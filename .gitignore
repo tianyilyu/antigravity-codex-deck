@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+.uv_cache/
+mcp_server/.venv/
+mcp_server/__pycache__/
+mcp_server/tests/__pycache__/
+mcp_server/ui/node_modules/
+*.log

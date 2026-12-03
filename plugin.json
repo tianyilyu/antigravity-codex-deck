@@ -1,0 +1,10 @@
+{
+  "name": "antigravity-codex-deck",
+  "description": "Orchestrate OpenAI Codex CLI as an async, sandboxed execution subagent from Google Antigravity with a live Codex Monitor side-pane UI, deterministic Model/Effort controls, and optional cc-switch multi-relay discovery.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check available Codex models and reasoning efforts, then open Codex Monitor",
+    "Use codex-worker at high effort to implement and verify this feature with tests",
+    "Run an independent read-only Codex code review on my uncommitted git changes"
+  ]
+}

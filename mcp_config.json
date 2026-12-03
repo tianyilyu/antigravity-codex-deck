@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "codex-worker": {
+      "command": "${PLUGIN_ROOT}/mcp_server/.venv/bin/python",
+      "args": [
+        "${PLUGIN_ROOT}/mcp_server/server.py"
+      ]
+    }
+  }
+}

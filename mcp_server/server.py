@@ -1,0 +1,741 @@
+"""FastMCP stdio server bridging Antigravity (Gemini) to local Codex CLI + MCP App UI.
+
+Supports dynamic capability discovery from `~/.codex/` and `~/.cc-switch/`,
+streaming MCP progress updates, non-blocking background subagent jobs
+(`codex_start` / `codex_status` / `codex_cancel`), optional Git `--worktree`,
+and a native Antigravity `Codex Monitor` side-pane MCP App (`ui://codex-worker/monitor.html`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import tomllib
+import urllib.request
+from pathlib import Path
+from typing import Any, Literal
+
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.types import CallToolResult, TextContent
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import runner  # noqa: E402
+from runner import (  # noqa: E402
+    cancel_job,
+    execute_codex_job,
+    get_job_status,
+    get_monitor_snapshot,
+    list_jobs,
+    start_codex_background_job,
+    wait_for_job,
+)
+
+CODEX_HOME_DIR = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+CC_SWITCH_DB = Path("~/.cc-switch/cc-switch.db").expanduser()
+DEFAULTS_FILE = Path(
+    os.environ.get("CODEX_WORKER_DEFAULTS_FILE")
+    or str(Path.home() / ".codex" / "worker_defaults.json")
+).expanduser()
+MONITOR_APP_URI = "ui://codex-worker/monitor.html"
+DEFAULT_MONITOR_HTML = _HERE / "ui" / "dist" / "monitor.html"
+
+MONITOR_PANE_META = {
+    "ui": {"resourceUri": MONITOR_APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Codex Monitor"},
+            {"type": "global", "title": "Codex Monitor"},
+        ]
+    },
+}
+APP_ONLY_META = {"ui": {"visibility": ["app"]}}
+
+ANTI_HEDGING_DIRECTIVE = (
+    "[EXECUTION DIRECTIVE]\n"
+    "Act strictly as a deterministic software engineer.\n"
+    "1. Style ban: NEVER use contrastive filler ('not X, but Y' / '不是……而是……'), "
+    "hedging, apologies, disclaimers, or conversational praise.\n"
+    "2. Code discipline: Write minimal, idiomatic code proportional to actual requirements. "
+    "Do not add speculative try/catch wrappers or unnecessary abstractions.\n"
+    "3. Output format: Return ONLY (a) modified file paths, (b) concise factual summary "
+    "of changes, and (c) exact verification command exit status & key output."
+)
+
+mcp = MCPServer("codex-worker")
+
+
+def _validate_cwd(cwd: str) -> Path:
+    path = Path(cwd).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
+    return path
+
+
+def _load_codex_config() -> dict:
+    cfg_path = CODEX_HOME_DIR / "config.toml"
+    if not cfg_path.is_file():
+        return {}
+    return tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+_DEFAULT_POLICY_MODES = {"auto", "fallback", "strict"}
+_DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+
+
+def load_defaults() -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "policy_mode": "auto",
+        "model": None,
+        "reasoning_effort": None,
+        "provider_name": None,
+    }
+    try:
+        raw = json.loads(DEFAULTS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return defaults
+    if not isinstance(raw, dict):
+        return defaults
+    mode = raw.get("policy_mode")
+    if mode in _DEFAULT_POLICY_MODES:
+        defaults["policy_mode"] = mode
+    for key in ("model", "reasoning_effort", "provider_name"):
+        value = raw.get(key)
+        defaults[key] = value.strip() if isinstance(value, str) and value.strip() else None
+    return defaults
+
+
+def _resolve_execution_options(
+    model: str | None,
+    reasoning_effort: str | None,
+    provider_name: str | None,
+) -> tuple[str | None, str | None, str | None, dict[str, Any]]:
+    defaults = load_defaults()
+    mode = defaults["policy_mode"]
+    pairs = (
+        (model, "model"),
+        (reasoning_effort, "reasoning_effort"),
+        (provider_name, "provider_name"),
+    )
+    if mode == "fallback":
+        resolved = tuple(caller if isinstance(caller, str) and caller.strip() else defaults[key] for caller, key in pairs)
+    elif mode == "strict":
+        resolved = tuple(defaults[key] if defaults[key] else caller for caller, key in pairs)
+    else:
+        resolved = (model, reasoning_effort, provider_name)
+    return (*resolved, defaults)
+
+
+def _extract_catalog_models(raw_catalog: dict) -> list[dict]:
+    items = []
+    for m in raw_catalog.get("models", []):
+        if not isinstance(m, dict):
+            continue
+        efforts = (
+            m.get("supported_reasoning_levels")
+            or m.get("reasoning_levels")
+            or m.get("reasoningLevels")
+            or []
+        )
+        if isinstance(efforts, list) and efforts and isinstance(efforts[0], dict):
+            efforts = [e.get("effort") for e in efforts if isinstance(e, dict) and e.get("effort")]
+        items.append(
+            {
+                "slug": m.get("slug") or m.get("model"),
+                "display_name": m.get("display_name") or m.get("displayName"),
+                "default_reasoning_level": m.get("default_reasoning_level")
+                or m.get("defaultReasoningLevel"),
+                "supported_reasoning_levels": efforts,
+                "context_window": m.get("context_window") or m.get("contextWindow"),
+            }
+        )
+    return items
+
+
+def _read_cc_switch_providers(include_secrets: bool = False) -> list[dict]:
+    if not CC_SWITCH_DB.is_file():
+        return []
+    providers = []
+    conn = sqlite3.connect(f"file:{CC_SWITCH_DB}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT id, name, is_current, settings_config "
+            "FROM providers WHERE app_type = 'codex' ORDER BY is_current DESC, sort_index ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    for pid, name, is_current, raw_cfg in rows:
+        cfg_obj = json.loads(raw_cfg or "{}")
+        toml_str = cfg_obj.get("config") if isinstance(cfg_obj, dict) else ""
+        parsed_toml = tomllib.loads(toml_str) if isinstance(toml_str, str) and toml_str.strip() else {}
+        mp_name = parsed_toml.get("model_provider")
+        mp_block = (parsed_toml.get("model_providers") or {}).get(mp_name, {}) if mp_name else {}
+
+        entry: dict = {
+            "id": pid,
+            "name": name,
+            "is_current": bool(is_current),
+            "model": parsed_toml.get("model"),
+            "model_reasoning_effort": parsed_toml.get("model_reasoning_effort"),
+            "model_provider": mp_name,
+            "base_url": mp_block.get("base_url") if isinstance(mp_block, dict) else None,
+            "wire_api": mp_block.get("wire_api") if isinstance(mp_block, dict) else None,
+        }
+        if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("modelCatalog"), dict):
+            entry["catalog_models"] = _extract_catalog_models(cfg_obj["modelCatalog"])
+        if include_secrets:
+            entry["_raw_toml"] = toml_str or ""
+            entry["_auth"] = cfg_obj.get("auth") if isinstance(cfg_obj, dict) else {}
+        providers.append(entry)
+    return providers
+
+
+def _cc_switch_auth_configured() -> bool:
+    if not CC_SWITCH_DB.is_file():
+        return False
+    conn = sqlite3.connect(f"file:{CC_SWITCH_DB}?mode=ro", uri=True)
+    try:
+        rows = conn.execute("SELECT settings_config FROM providers WHERE app_type = 'codex'").fetchall()
+    finally:
+        conn.close()
+    for (raw_cfg,) in rows:
+        try:
+            cfg_obj = json.loads(raw_cfg or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(cfg_obj, dict) and cfg_obj.get("auth"):
+            return True
+    return False
+
+
+def _query_remote_models_sync(base_url: str, token: str) -> dict:
+    base = base_url.rstrip("/")
+    candidates = [f"{base}/models"] if base.endswith("/v1") else [f"{base}/v1/models", f"{base}/models"]
+    last_error = None
+    for url in candidates:
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {token}", "User-Agent": "codex-worker/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                ids = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+                return {"ok": True, "endpoint": url, "models": ids}
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"{url}: {exc}"
+    return {"ok": False, "error": last_error}
+
+
+def _common_codex_overrides(
+    sandbox: str,
+    reasoning_effort: str | None,
+    model: str | None,
+) -> list[str]:
+    opts = [
+        "-c",
+        "notify=[]",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        f'sandbox_mode="{sandbox}"',
+        "-c",
+        'approval_policy="never"',
+    ]
+    if reasoning_effort and reasoning_effort.strip():
+        opts.extend(["-c", f'model_reasoning_effort="{reasoning_effort.strip()}"'])
+    if model and model.strip():
+        opts.extend(["-m", model.strip()])
+    return opts
+
+
+def _prepare_provider_env(
+    provider_name: str | None,
+) -> tuple[tempfile.TemporaryDirectory[str] | None, dict[str, str] | None]:
+    if not provider_name or not provider_name.strip():
+        return None, None
+
+    target = provider_name.strip().lower()
+    providers = _read_cc_switch_providers(include_secrets=True)
+    matched = next(
+        (p for p in providers if p["name"].lower() == target or p["id"].lower() == target),
+        None,
+    )
+    if not matched:
+        available = [p["name"] for p in providers]
+        raise ValueError(f"Unknown cc-switch Codex provider '{provider_name}'. Available: {available}")
+    if matched.get("is_current"):
+        return None, None
+
+    tmp_dir = tempfile.TemporaryDirectory(prefix="codex_home_")
+    home_path = Path(tmp_dir.name)
+    os.chmod(home_path, 0o700)
+
+    raw_toml = matched.get("_raw_toml") or ""
+    auth_obj = matched.get("_auth")
+    if raw_toml:
+        (home_path / "config.toml").write_text(raw_toml, encoding="utf-8")
+        os.chmod(home_path / "config.toml", 0o600)
+    if isinstance(auth_obj, dict) and auth_obj:
+        (home_path / "auth.json").write_text(json.dumps(auth_obj), encoding="utf-8")
+        os.chmod(home_path / "auth.json", 0o600)
+
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(home_path)
+    return tmp_dir, env
+
+
+def _build_exec_args(
+    work_dir: Path,
+    sandbox: str,
+    reasoning_effort: str | None,
+    model: str | None,
+    worktree: bool,
+) -> list[str]:
+    args = [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        str(work_dir),
+    ]
+    if worktree:
+        args.append("--worktree")
+    args.extend(_common_codex_overrides(sandbox, reasoning_effort, model))
+    args.append("-")
+    return args
+
+
+def _monitor_summary_text(snapshot: dict) -> str:
+    jobs = snapshot.get("jobs") or []
+    sel = snapshot.get("selected_job")
+    if not sel:
+        return "Codex Monitor opened. No Codex jobs recorded yet."
+    label = sel.get("title") or sel.get("job_id")
+    return (
+        f"Codex Monitor showing `{label}` (`{sel.get('job_id')}`, "
+        f"status={sel.get('status')}, elapsed={sel.get('elapsed_sec')}s, "
+        f"events={len(sel.get('full_events') or [])}, total_jobs={len(jobs)})."
+    )
+
+
+def _collect_capabilities(query_remote_models: bool = False) -> dict:
+    cfg = _load_codex_config()
+    active_provider_id = cfg.get("model_provider")
+    providers_cfg = cfg.get("model_providers") or {}
+    active_provider_block = providers_cfg.get(active_provider_id, {}) if active_provider_id else {}
+
+    catalog_path = Path(
+        cfg.get("model_catalog_json") or (CODEX_HOME_DIR / "cc-switch-model-catalog.json")
+    ).expanduser()
+    catalog_models: list[dict] = []
+    if catalog_path.is_file():
+        try:
+            catalog_models = _extract_catalog_models(
+                json.loads(catalog_path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError, TypeError):
+            catalog_models = []
+
+    desktop_cfg = cfg.get("desktop") or {}
+    available_efforts: list[str] = []
+    for model_info in catalog_models:
+        for effort in model_info.get("supported_reasoning_levels") or []:
+            if effort not in available_efforts:
+                available_efforts.append(effort)
+    if not available_efforts:
+        configured_efforts = desktop_cfg.get("enabled-reasoning-efforts")
+        if isinstance(configured_efforts, list):
+            available_efforts = [e for e in configured_efforts if isinstance(e, str) and e]
+    if not available_efforts:
+        available_efforts = list(_DEFAULT_EFFORTS)
+
+    auth_path = CODEX_HOME_DIR / "auth.json"
+    auth_configured = bool(
+        os.environ.get("OPENAI_API_KEY")
+        or auth_path.is_file()
+        or (isinstance(active_provider_block, dict) and active_provider_block.get("experimental_bearer_token"))
+        or _cc_switch_auth_configured()
+    )
+    payload: dict[str, Any] = {
+        "active": {
+            "model": cfg.get("model"),
+            "model_provider": active_provider_id,
+            "provider_name": active_provider_block.get("name")
+            if isinstance(active_provider_block, dict)
+            else None,
+            "base_url": active_provider_block.get("base_url")
+            if isinstance(active_provider_block, dict)
+            else None,
+            "wire_api": active_provider_block.get("wire_api")
+            if isinstance(active_provider_block, dict)
+            else None,
+            "model_reasoning_effort": cfg.get("model_reasoning_effort"),
+            "desktop_enabled_reasoning_efforts": desktop_cfg.get("enabled-reasoning-efforts"),
+        },
+        "catalog_models": catalog_models,
+        "cc_switch_installed": CC_SWITCH_DB.is_file(),
+        "cc_switch_providers": _read_cc_switch_providers(include_secrets=False),
+        "auth_configured": auth_configured,
+        "available_efforts": available_efforts,
+    }
+
+    if query_remote_models and isinstance(active_provider_block, dict):
+        base_url = active_provider_block.get("base_url")
+        token = active_provider_block.get("experimental_bearer_token") or ""
+        if not token and auth_path.is_file():
+            try:
+                auth_json = json.loads(auth_path.read_text(encoding="utf-8"))
+                token = auth_json.get("OPENAI_API_KEY", "")
+            except (OSError, ValueError, TypeError):
+                token = ""
+        if base_url and token:
+            payload["remote_models_probe"] = _query_remote_models_sync(base_url, token)
+    return payload
+
+
+def _with_app_metadata(payload: dict | None = None) -> dict:
+    result = dict(payload or {})
+    result["defaults"] = load_defaults()
+    result["capabilities"] = _collect_capabilities(query_remote_models=False)
+    return result
+
+
+@mcp.resource(
+    MONITOR_APP_URI,
+    name="Codex Monitor",
+    description="Live Antigravity side-pane UI for monitoring and steering Codex worker jobs",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def monitor_html() -> str:
+    html_path = Path(os.environ.get("CODEX_MONITOR_HTML", str(DEFAULT_MONITOR_HTML))).expanduser()
+    if not html_path.is_file():
+        return (
+            "<!doctype html><html><body><pre>"
+            f"Codex Monitor UI bundle not found at {html_path}."
+            "</pre></body></html>"
+        )
+    return html_path.read_text(encoding="utf-8")
+
+
+@mcp.tool(
+    name="codex_monitor",
+    title="Codex Monitor",
+    description=(
+        "Open or refresh the interactive Codex Monitor side-pane UI showing live execution "
+        "timeline, command outputs, git diffs, changed files, Stop control, and Gemini steering."
+    ),
+    meta=MONITOR_PANE_META,
+)
+async def codex_monitor(job_id: str | None = None) -> CallToolResult:
+    """Open or update the Codex Monitor MCP App view."""
+    snap = _with_app_metadata(get_monitor_snapshot(job_id=job_id))
+    return CallToolResult(
+        content=[TextContent(type="text", text=_monitor_summary_text(snap))],
+        structuredContent=snap,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def codex_monitor_snapshot(job_id: str | None = None) -> CallToolResult:
+    """App-only tool for polling live Codex job state and full event logs."""
+    snap = _with_app_metadata(get_monitor_snapshot(job_id=job_id))
+    return CallToolResult(
+        content=[TextContent(type="text", text="ok")],
+        structuredContent=snap,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def codex_app_cancel(job_id: str) -> CallToolResult:
+    """App-only tool allowing the Codex Monitor Stop button to cancel a running job."""
+    await cancel_job(job_id)
+    snap = _with_app_metadata(get_monitor_snapshot(job_id=job_id))
+    return CallToolResult(
+        content=[TextContent(type="text", text="cancelled")],
+        structuredContent=snap,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def codex_get_defaults() -> CallToolResult:
+    """App-only tool returning persisted Model/Effort policy defaults."""
+    payload = _with_app_metadata()
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload["defaults"], ensure_ascii=False))],
+        structuredContent=payload,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def codex_set_defaults(
+    policy_mode: Literal["auto", "fallback", "strict"] = "auto",
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    provider_name: str | None = None,
+) -> CallToolResult:
+    """App-only tool persisting Model/Effort policy defaults."""
+    if policy_mode not in _DEFAULT_POLICY_MODES:
+        raise ValueError(f"Invalid policy_mode: {policy_mode}")
+    payload = {
+        "policy_mode": policy_mode,
+        "model": model.strip() if isinstance(model, str) and model.strip() else None,
+        "reasoning_effort": reasoning_effort.strip()
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip()
+        else None,
+        "provider_name": provider_name.strip()
+        if isinstance(provider_name, str) and provider_name.strip()
+        else None,
+    }
+    DEFAULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(DEFAULTS_FILE.parent, 0o700)
+    runner._atomic_write(DEFAULTS_FILE, json.dumps(payload, ensure_ascii=False, indent=2))
+    result = _with_app_metadata()
+    return CallToolResult(
+        content=[TextContent(type="text", text="ok")],
+        structuredContent=result,
+    )
+
+
+@mcp.tool()
+async def codex_capabilities(query_remote_models: bool = False) -> str:
+    """Inspect available Codex models, reasoning efforts, and cc-switch providers dynamically."""
+    capabilities = _collect_capabilities(query_remote_models=query_remote_models)
+    return json.dumps(
+        {
+            "defaults": load_defaults(),
+            "capabilities": capabilities,
+            **capabilities,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+async def codex_run(
+    prompt: str,
+    cwd: str,
+    title: str | None = None,
+    sandbox: Literal["read-only", "workspace-write"] = "workspace-write",
+    reasoning_effort: str | None = None,
+    model: str | None = None,
+    provider_name: str | None = None,
+    worktree: bool = False,
+    timeout_sec: int = 150,
+    ctx: Context | None = None,
+) -> str:
+    """Run a Codex agent session synchronously with live MCP progress streaming."""
+    model, reasoning_effort, provider_name, _ = _resolve_execution_options(
+        model, reasoning_effort, provider_name
+    )
+    work_dir = _validate_cwd(cwd)
+    tmp_dir, env = _prepare_provider_env(provider_name)
+    full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[TASK]\n{prompt.strip()}"
+    args = _build_exec_args(work_dir, sandbox, reasoning_effort, model, worktree)
+    result = await execute_codex_job(
+        tool="codex_run",
+        args=args,
+        cwd=work_dir,
+        stdin_text=full_prompt,
+        timeout_sec=timeout_sec,
+        include_git_status=(sandbox == "workspace-write"),
+        model=model,
+        reasoning_effort=reasoning_effort,
+        provider_name=provider_name,
+        task_preview=prompt.strip(),
+        title=title,
+        directive_note=ANTI_HEDGING_DIRECTIVE,
+        env=env,
+        tmp_dir=tmp_dir,
+        ctx=ctx,
+    )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def codex_start(
+    prompt: str,
+    cwd: str,
+    title: str | None = None,
+    sandbox: Literal["read-only", "workspace-write"] = "workspace-write",
+    reasoning_effort: str | None = None,
+    model: str | None = None,
+    provider_name: str | None = None,
+    worktree: bool = False,
+    timeout_sec: int = 0,
+) -> str:
+    """Start a long-running Codex task in the background and return `job_id` immediately.
+
+    `timeout_sec <= 0` (the default) imposes no hard wall-clock limit so deep `high`/`max`
+    tasks can finish naturally; stop manually anytime via `codex_cancel` or Monitor `Stop`.
+    """
+    model, reasoning_effort, provider_name, _ = _resolve_execution_options(
+        model, reasoning_effort, provider_name
+    )
+    work_dir = _validate_cwd(cwd)
+    tmp_dir, env = _prepare_provider_env(provider_name)
+    full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[TASK]\n{prompt.strip()}"
+    args = _build_exec_args(work_dir, sandbox, reasoning_effort, model, worktree)
+    handle = start_codex_background_job(
+        tool="codex_start",
+        args=args,
+        cwd=work_dir,
+        stdin_text=full_prompt,
+        timeout_sec=timeout_sec,
+        include_git_status=(sandbox == "workspace-write"),
+        model=model,
+        reasoning_effort=reasoning_effort,
+        provider_name=provider_name,
+        task_preview=prompt.strip(),
+        title=title,
+        directive_note=ANTI_HEDGING_DIRECTIVE,
+        env=env,
+        tmp_dir=tmp_dir,
+    )
+    return json.dumps(handle, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def codex_status(job_id: str, tail_events: int = 10) -> str:
+    """Inspect compact live progress and final result of a Codex job by `job_id`."""
+    return json.dumps(get_job_status(job_id, tail_events=tail_events), ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def codex_wait(job_id: str, timeout_sec: int = 120) -> str:
+    """Wait up to `timeout_sec` (max 150s) for a background job to finish and wake immediately on completion."""
+    return json.dumps(await wait_for_job(job_id, timeout_sec=timeout_sec), ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def codex_cancel(job_id: str) -> str:
+    """Terminate a running background Codex job by `job_id`."""
+    return json.dumps(await cancel_job(job_id), ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def codex_list_jobs(limit: int = 10) -> str:
+    """List recent and active Codex worker jobs newest-first."""
+    return json.dumps({"jobs": list_jobs(limit=limit)}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def codex_reply(
+    thread_id: str,
+    prompt: str,
+    cwd: str,
+    title: str | None = None,
+    sandbox: Literal["read-only", "workspace-write"] = "workspace-write",
+    reasoning_effort: str | None = None,
+    model: str | None = None,
+    provider_name: str | None = None,
+    timeout_sec: int = 150,
+    ctx: Context | None = None,
+) -> str:
+    """Continue an existing Codex thread by `thread_id` with live MCP progress streaming."""
+    model, reasoning_effort, provider_name, _ = _resolve_execution_options(
+        model, reasoning_effort, provider_name
+    )
+    work_dir = _validate_cwd(cwd)
+    tmp_dir, env = _prepare_provider_env(provider_name)
+    full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[FOLLOW-UP]\n{prompt.strip()}"
+    args = [
+        "exec",
+        "resume",
+        "--json",
+        "--skip-git-repo-check",
+        *_common_codex_overrides(sandbox, reasoning_effort, model),
+        thread_id,
+        "-",
+    ]
+    result = await execute_codex_job(
+        tool="codex_reply",
+        args=args,
+        cwd=work_dir,
+        stdin_text=full_prompt,
+        timeout_sec=timeout_sec,
+        include_git_status=(sandbox == "workspace-write"),
+        model=model,
+        reasoning_effort=reasoning_effort,
+        provider_name=provider_name,
+        task_preview=prompt.strip(),
+        title=title or f"Follow-up: {prompt.strip()[:40]}",
+        directive_note=ANTI_HEDGING_DIRECTIVE,
+        env=env,
+        tmp_dir=tmp_dir,
+        ctx=ctx,
+    )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def codex_review(
+    cwd: str,
+    title: str | None = None,
+    uncommitted: bool = True,
+    base_branch: str | None = None,
+    commit: str | None = None,
+    prompt: str | None = None,
+    reasoning_effort: str | None = None,
+    model: str | None = None,
+    provider_name: str | None = None,
+    timeout_sec: int = 150,
+    ctx: Context | None = None,
+) -> str:
+    """Run a read-only Codex code review on uncommitted changes, a branch diff, or a commit."""
+    model, reasoning_effort, provider_name, _ = _resolve_execution_options(
+        model, reasoning_effort, provider_name
+    )
+    work_dir = _validate_cwd(cwd)
+    tmp_dir, env = _prepare_provider_env(provider_name)
+    args = [
+        "exec",
+        "review",
+        "--json",
+        "--skip-git-repo-check",
+        *_common_codex_overrides("read-only", reasoning_effort, model),
+    ]
+    stdin_text: str | None = None
+    if base_branch:
+        args.extend(["--base", base_branch])
+    elif commit:
+        args.extend(["--commit", commit])
+    elif uncommitted and not (prompt and prompt.strip()):
+        args.append("--uncommitted")
+    elif prompt and prompt.strip():
+        stdin_text = f"{ANTI_HEDGING_DIRECTIVE}\n\n[REVIEW FOCUS]\n{prompt.strip()}"
+        args.append("-")
+    else:
+        args.append("--uncommitted")
+
+    result = await execute_codex_job(
+        tool="codex_review",
+        args=args,
+        cwd=work_dir,
+        stdin_text=stdin_text,
+        timeout_sec=timeout_sec,
+        include_git_status=False,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        provider_name=provider_name,
+        task_preview=(prompt or "code review").strip(),
+        title=title or "Code Review",
+        directive_note=ANTI_HEDGING_DIRECTIVE if stdin_text else "",
+        env=env,
+        tmp_dir=tmp_dir,
+        ctx=ctx,
+    )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

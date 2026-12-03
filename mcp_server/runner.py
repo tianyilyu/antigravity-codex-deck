@@ -1,0 +1,893 @@
+"""Subprocess execution, live JSONL streaming, rich traces, and job manager for codex-worker."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CODEX_BIN = (
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+    "CodexCLI.app/Contents/MacOS/codex"
+)
+
+
+def resolve_codex_bin() -> str:
+    env_bin = os.environ.get("CODEX_BIN", "").strip()
+    if env_bin:
+        found = shutil.which(env_bin)
+        return found or env_bin
+    found = shutil.which("codex")
+    if found:
+        return found
+    return DEFAULT_CODEX_BIN
+
+
+CODEX_BIN = resolve_codex_bin()
+JOBS_DIR = Path(
+    os.environ.get("CODEX_WORKER_JOBS_DIR")
+    or str(Path.home() / ".codex" / "worker_jobs")
+).expanduser()
+DEFAULTS_FILE = Path(
+    os.environ.get("CODEX_WORKER_DEFAULTS_FILE")
+    or str(Path.home() / ".codex" / "worker_defaults.json")
+).expanduser()
+_JOB_ID_RE = re.compile(r"^[0-9a-f]{12,32}$")
+STREAM_LINE_LIMIT = 4 * 1024 * 1024
+MAX_RECENT_EVENTS = 30
+MAX_FULL_EVENTS = 120
+MAX_DETAIL_CHARS = 4096
+MAX_DIFF_CHARS = 12000
+MAX_FILE_PATCH_CHARS = 6000
+MAX_PROMPT_CHARS = 16000
+_HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$")
+
+_JOBS: dict[str, dict[str, Any]] = {}
+_PROCS: dict[str, asyncio.subprocess.Process] = {}
+_TASKS: dict[str, asyncio.Task[Any]] = {}
+
+
+def is_deprecation_noise(msg: str) -> bool:
+    noisy_markers = (
+        "is deprecated",
+        "ignoring 1 unrecognized configuration setting",
+        "windows.base_url",
+    )
+    return any(marker in msg for marker in noisy_markers)
+
+
+def _truncate(text: str, limit: int = 240, single_line: bool = True) -> str:
+    clean = " ".join(text.split()) if single_line else text.strip()
+    return clean if len(clean) <= limit else f"{clean[: limit - 3]}..."
+
+
+def _extract_event_details(event: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Return `(kind, short_summary, full_detail)` for a Codex JSONL event, or `None`."""
+    etype = event.get("type")
+    if etype == "thread.started":
+        tid = event.get("thread_id") or ""
+        msg = f"Session started: {tid}"
+        return ("thread.started", msg, msg)
+    if etype == "turn.started":
+        return ("turn.started", "Turn started", "Turn started")
+    if etype == "turn.completed":
+        usage = event.get("usage") or {}
+        out_tok = usage.get("output_tokens", 0)
+        in_tok = usage.get("input_tokens", 0)
+        msg = f"Turn completed (in={in_tok}, out={out_tok})"
+        return ("turn.completed", msg, json.dumps(usage, ensure_ascii=False))
+    if etype == "error":
+        msg = (event.get("message") or "").strip()
+        if msg and not is_deprecation_noise(msg):
+            return ("error", _truncate(msg), _truncate(msg, MAX_DETAIL_CHARS, single_line=False))
+        return None
+    if etype in ("item.started", "item.completed"):
+        item = event.get("item") or {}
+        itype = item.get("type") or "item"
+        phase = "started" if etype == "item.started" else "completed"
+        if itype == "agent_message":
+            text = (item.get("text") or "").strip()
+            if not text:
+                return None
+            return ("agent_message", _truncate(text), _truncate(text, MAX_DETAIL_CHARS, single_line=False))
+        if itype == "error":
+            msg = (item.get("message") or "").strip()
+            if msg and not is_deprecation_noise(msg):
+                return ("error", _truncate(msg), _truncate(msg, MAX_DETAIL_CHARS, single_line=False))
+            return None
+        if itype in ("command_execution", "local_shell_call"):
+            cmd = str(item.get("command") or item.get("command_line") or "").strip()
+            output = str(item.get("aggregated_output") or item.get("output") or "").strip()
+            exit_code = item.get("exit_code")
+            suffix = f" (exit={exit_code})" if exit_code is not None else ""
+            short = _truncate(f"{cmd}{suffix}" if cmd else f"command {phase}")
+            parts = []
+            if cmd:
+                parts.append(f"$ {cmd}{suffix}")
+            if output:
+                parts.append(output)
+            full = _truncate("\n".join(parts) if parts else short, MAX_DETAIL_CHARS, single_line=False)
+            return (f"command.{phase}", short, full)
+        if itype == "file_change":
+            changes = item.get("changes") or item.get("files") or []
+            lines = []
+            paths = []
+            for ch in changes:
+                if isinstance(ch, dict):
+                    p = ch.get("path") or ""
+                    kind = ch.get("kind") or "edit"
+                    if p:
+                        paths.append(p)
+                        lines.append(f"[{kind}] {p}")
+                else:
+                    paths.append(str(ch))
+                    lines.append(str(ch))
+            short = _truncate(", ".join(paths[:5]) if paths else f"file_change {phase}")
+            full = _truncate("\n".join(lines) if lines else short, MAX_DETAIL_CHARS, single_line=False)
+            return (f"file.{phase}", short, full)
+        if itype == "reasoning":
+            text = (item.get("text") or item.get("summary") or "").strip()
+            short = _truncate(text or "reasoning step")
+            full = _truncate(text or "reasoning step", MAX_DETAIL_CHARS, single_line=False)
+            return ("reasoning", short, full)
+        fallback = str(item.get("name") or item.get("id") or itype)
+        return (f"{itype}.{phase}", _truncate(fallback), _truncate(json.dumps(item, ensure_ascii=False), MAX_DETAIL_CHARS, single_line=False))
+    return None
+
+
+def summarize_codex_event(event: dict[str, Any]) -> tuple[str, str] | None:
+    """Return `(kind, short_detail)` for a Codex JSONL event, or `None` if ignorable."""
+    extracted = _extract_event_details(event)
+    if extracted is None:
+        return None
+    return (extracted[0], extracted[1])
+
+
+def _derive_job_title(title: str | None, task_preview: str, tool: str) -> str:
+    if title and title.strip():
+        return _truncate(title.strip(), 60)
+    raw = " ".join((task_preview or "").split())
+    if not raw:
+        return tool
+    return _truncate(raw, 56)
+
+
+def _render_markdown_log(payload: dict[str, Any]) -> str:
+    started = datetime.fromtimestamp(payload["started_at"]).strftime("%Y-%m-%d %H:%M:%S")
+    heading = payload.get("title") or payload["job_id"]
+    lines = [
+        f"# Codex Job: {heading} (`{payload['job_id']}` · {payload['status']})",
+        "",
+        f"- **Tool**: `{payload.get('tool')}` | **Model**: `{payload.get('model') or 'default'}` | **Effort**: `{payload.get('reasoning_effort') or 'default'}` | **Provider**: `{payload.get('provider_name') or 'active'}`",
+        f"- **Workspace**: `{payload.get('cwd')}`",
+        f"- **Started**: {started} | **Elapsed**: {payload.get('elapsed_sec', 0)}s | **Thread**: `{payload.get('thread_id') or '-'}`",
+    ]
+    if payload.get("task_preview"):
+        lines.extend(["", "## Prompt Sent to Codex", "", payload["task_preview"]])
+
+    full_events = payload.get("full_events") or []
+    if full_events:
+        lines.extend(["", "## Execution Timeline", ""])
+        for ev in full_events:
+            ts_str = datetime.fromtimestamp(ev["ts"]).strftime("%H:%M:%S")
+            lines.append(f"### Step {ev['step']} · `{ev['kind']}` ({ts_str})")
+            lines.append("")
+            detail = (ev.get("detail") or "").strip()
+            if ev["kind"].startswith("command.") or ev["kind"].startswith("file."):
+                lines.extend(["```text", detail, "```", ""])
+            else:
+                lines.extend([detail, ""])
+
+    if payload.get("changed_files"):
+        lines.extend(["## Changed Files", ""])
+        for cf in payload["changed_files"]:
+            lines.append(f"- `{cf['status']}` `{cf['path']}`")
+        lines.append("")
+
+    if payload.get("diff_preview"):
+        lines.extend(["## Diff Preview", "", "```diff", payload["diff_preview"], "```", ""])
+
+    if payload.get("summary"):
+        lines.extend(["## Final Summary", "", payload["summary"], ""])
+
+    if payload.get("errors"):
+        lines.extend(["## Errors", "", "```text", "\n".join(payload["errors"]), "```", ""])
+
+    return "\n".join(lines)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _persist_job(job: dict[str, Any]) -> None:
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(JOBS_DIR, 0o700)
+    payload = dict(job)
+    payload["elapsed_sec"] = round(
+        (payload.get("finished_at") or time.time()) - payload["started_at"], 2
+    )
+    _atomic_write(JOBS_DIR / f"{job['job_id']}.json", json.dumps(payload, ensure_ascii=False, indent=2))
+    _atomic_write(JOBS_DIR / f"{job['job_id']}.md", _render_markdown_log(payload))
+
+
+def _new_job_record(
+    tool: str,
+    cwd: Path,
+    model: str | None,
+    reasoning_effort: str | None,
+    provider_name: str | None,
+    task_preview: str = "",
+    title: str | None = None,
+    directive_note: str = "",
+) -> dict[str, Any]:
+    job_id = uuid.uuid4().hex[:12]
+    now = time.time()
+    job_title = _derive_job_title(title, task_preview, tool)
+    job: dict[str, Any] = {
+        "job_id": job_id,
+        "title": job_title,
+        "status": "running",
+        "tool": tool,
+        "cwd": str(cwd),
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "provider_name": provider_name,
+        "task_preview": _truncate(task_preview, MAX_PROMPT_CHARS, single_line=False) if task_preview else "",
+        "directive_note": directive_note,
+        "started_at": now,
+        "updated_at": now,
+        "finished_at": None,
+        "thread_id": None,
+        "exit_code": None,
+        "recent_events": [],
+        "full_events": [],
+        "changed_files": [],
+        "diff_preview": "",
+        "summary": "",
+        "git_status": None,
+        "usage": None,
+        "errors": [],
+        "log_file": str(JOBS_DIR / f"{job_id}.json"),
+        "md_log_file": str(JOBS_DIR / f"{job_id}.md"),
+    }
+    _JOBS[job_id] = job
+    _persist_job(job)
+    return job
+
+
+async def _run_git(cwd: Path, *git_args: str) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *git_args,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    stdout, _ = await proc.communicate()
+    return proc.returncode or 0, stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+
+
+async def git_status_short(cwd: Path) -> str | None:
+    if not (cwd / ".git").exists():
+        return None
+    rc, out = await _run_git(cwd, "status", "--short")
+    if rc != 0:
+        return None
+    return out.strip() or "(clean)"
+
+
+def _parse_numstat(raw: str) -> dict[str, tuple[int, int]]:
+    stats: dict[str, tuple[int, int]] = {}
+    for line in raw.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        add_s, del_s, path = parts[0].strip(), parts[1].strip(), parts[-1].strip()
+        if not add_s.isdigit() or not del_s.isdigit():
+            continue
+        cur_a, cur_d = stats.get(path, (0, 0))
+        stats[path] = (cur_a + int(add_s), cur_d + int(del_s))
+    return stats
+
+
+def _split_diff_by_file(diff_text: str) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]]:
+    patches: dict[str, list[str]] = {}
+    hunks: dict[str, list[dict[str, Any]]] = {}
+    current_path: str | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"^diff --git a/.+? b/(.+)$", line)
+            current_path = m.group(1) if m else None
+            if current_path:
+                patches.setdefault(current_path, []).append(line)
+                hunks.setdefault(current_path, [])
+            continue
+        if current_path:
+            patches[current_path].append(line)
+            hm = _HUNK_RE.match(line)
+            if hm:
+                start = int(hm.group(1))
+                count = int(hm.group(2)) if hm.group(2) is not None else 1
+                ctx_hdr = hm.group(3).strip()
+                hunks[current_path].append({"start_line": start, "count": count, "header": ctx_hdr})
+    joined = {
+        k: (
+            "\n".join(v)[:MAX_FILE_PATCH_CHARS]
+            + ("\n... (patch truncated)" if len("\n".join(v)) > MAX_FILE_PATCH_CHARS else "")
+        )
+        for k, v in patches.items()
+    }
+    return joined, hunks
+
+
+def _untracked_file_preview(
+    candidate: Path, cwd_root: Path | None = None
+) -> tuple[int, str]:
+    if candidate.is_symlink():
+        return 0, "(symlink)"
+    try:
+        resolved = candidate.resolve()
+        if cwd_root is not None and not resolved.is_relative_to(cwd_root.resolve()):
+            return 0, "(outside workspace)"
+        if not resolved.is_file():
+            return 0, ""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(resolved, flags)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(256 * 1024)
+    except OSError:
+        return 0, ""
+    if b"\x00" in raw[:4096]:
+        return 0, "(binary file)"
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    preview_lines = [f"+{ln}" for ln in lines[:120]]
+    if len(lines) > 120:
+        preview_lines.append(f"... ({len(lines) - 120} more lines)")
+    patch = f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(preview_lines)
+    return len(lines), patch[:MAX_FILE_PATCH_CHARS]
+
+
+async def _collect_git_details(cwd: Path) -> tuple[str | None, list[dict[str, Any]], str]:
+    if not (cwd / ".git").exists():
+        return None, [], ""
+    cwd_root = cwd.resolve()
+    rc, status_out = await _run_git(cwd, "status", "--short")
+    if rc != 0:
+        return None, [], ""
+
+    _, numstat_work = await _run_git(cwd, "diff", "--numstat")
+    _, numstat_staged = await _run_git(cwd, "diff", "--cached", "--numstat")
+    stats = _parse_numstat(numstat_work)
+    for k, (a, d) in _parse_numstat(numstat_staged).items():
+        ca, cd = stats.get(k, (0, 0))
+        stats[k] = (ca + a, cd + d)
+
+    _, diff_stat = await _run_git(cwd, "diff", "--stat")
+    _, diff_work = await _run_git(cwd, "diff", "--no-color")
+    _, diff_staged = await _run_git(cwd, "diff", "--cached", "--no-color")
+    combined_raw_diff = "\n".join(p for p in (diff_work, diff_staged) if p)
+    file_patches, file_hunks = _split_diff_by_file(combined_raw_diff)
+
+    changed: list[dict[str, Any]] = []
+    for line in status_out.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2].strip() or "?"
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        candidate = cwd / rel
+        resolved = candidate.resolve()
+        in_workspace = resolved.is_relative_to(cwd_root)
+        added, removed = stats.get(rel, (0, 0))
+        hunk_list = file_hunks.get(rel, [])
+        patch = file_patches.get(rel, "")
+        if code == "??":
+            if candidate.is_symlink() or not in_workspace:
+                patch = "(symlink)" if in_workspace else "(symlink outside workspace)"
+            elif resolved.is_file():
+                added, patch = _untracked_file_preview(candidate, cwd_root=cwd_root)
+                if added:
+                    hunk_list = [{"start_line": 1, "count": added, "header": "new file"}]
+        changed.append(
+            {
+                "status": code,
+                "path": rel,
+                "abs_path": str(resolved if in_workspace else candidate),
+                "added": added,
+                "removed": removed,
+                "hunks": hunk_list,
+                "patch": patch,
+            }
+        )
+
+    combined_diff = "\n\n".join(part for part in (diff_stat, combined_raw_diff) if part)
+    if len(combined_diff) > MAX_DIFF_CHARS:
+        combined_diff = f"{combined_diff[:MAX_DIFF_CHARS]}\n... (diff truncated)"
+    return (status_out or "(clean)"), changed, combined_diff
+
+
+def _merge_file_change(job: dict[str, Any], cwd: Path, changes: list[Any]) -> None:
+    existing = {cf["path"]: cf for cf in job.get("changed_files") or [] if isinstance(cf, dict)}
+    for ch in changes:
+        if isinstance(ch, dict):
+            raw_path = str(ch.get("path") or "").strip()
+            kind = str(ch.get("kind") or "M")
+        else:
+            raw_path = str(ch).strip()
+            kind = "M"
+        if not raw_path:
+            continue
+        p = Path(raw_path)
+        abs_p = p if p.is_absolute() else (cwd / p).resolve()
+        try:
+            rel = str(abs_p.relative_to(cwd.resolve()))
+        except ValueError:
+            rel = raw_path
+        existing[rel] = {"status": kind[:2].upper(), "path": rel, "abs_path": str(abs_p)}
+    job["changed_files"] = list(existing.values())
+
+
+async def _emit_progress(ctx: Any, step: int, message: str) -> None:
+    if ctx is None:
+        return
+    with contextlib.suppress(Exception):
+        await ctx.report_progress(float(step), None, message=message)
+
+
+async def _read_stderr(stream: asyncio.StreamReader | None) -> str:
+    if stream is None:
+        return ""
+    data = await stream.read()
+    return data.decode("utf-8", errors="replace").strip()
+
+
+async def _stream_codex_process(
+    proc: asyncio.subprocess.Process,
+    job: dict[str, Any],
+    cwd: Path,
+    ctx: Any,
+    timeout_sec: int,
+) -> tuple[list[str], str, bool]:
+    raw_lines: list[str] = []
+    messages: list[str] = []
+    step_count = 0
+    timed_out = False
+
+    async def _consume_stdout() -> None:
+        nonlocal step_count
+        if proc.stdout is None:
+            return
+        while True:
+            line_b = await proc.stdout.readline()
+            if not line_b:
+                break
+            line = line_b.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            raw_lines.append(line)
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            etype = event.get("type")
+            if etype == "thread.started" and event.get("thread_id"):
+                job["thread_id"] = event["thread_id"]
+            elif etype == "turn.completed":
+                job["usage"] = event.get("usage")
+            elif etype == "item.completed":
+                item = event.get("item") or {}
+                itype = item.get("type")
+                if itype == "agent_message":
+                    txt = (item.get("text") or "").strip()
+                    if txt:
+                        messages.append(txt)
+                elif itype == "file_change":
+                    _merge_file_change(job, cwd, item.get("changes") or item.get("files") or [])
+                elif itype == "error":
+                    err_msg = (item.get("message") or "").strip()
+                    if err_msg and not is_deprecation_noise(err_msg):
+                        job["errors"].append(err_msg)
+            elif etype == "error":
+                err_msg = (event.get("message") or "").strip()
+                if err_msg and not is_deprecation_noise(err_msg):
+                    job["errors"].append(err_msg)
+
+            extracted = _extract_event_details(event)
+            if extracted is not None:
+                kind, short_detail, full_detail = extracted
+                step_count += 1
+                ts = round(time.time(), 2)
+                job["updated_at"] = ts
+                job["recent_events"].append(
+                    {"step": step_count, "ts": ts, "kind": kind, "detail": short_detail}
+                )
+                if len(job["recent_events"]) > MAX_RECENT_EVENTS:
+                    job["recent_events"] = job["recent_events"][-MAX_RECENT_EVENTS:]
+                job["full_events"].append(
+                    {"step": step_count, "ts": ts, "kind": kind, "detail": full_detail}
+                )
+                if len(job["full_events"]) > MAX_FULL_EVENTS:
+                    job["full_events"] = job["full_events"][-MAX_FULL_EVENTS:]
+                _persist_job(job)
+                await _emit_progress(ctx, step_count, f"[{kind}] {short_detail}")
+
+    stderr_task = asyncio.create_task(_read_stderr(proc.stderr))
+    try:
+        if timeout_sec and timeout_sec > 0:
+            await asyncio.wait_for(_consume_stdout(), timeout=timeout_sec)
+            await asyncio.wait_for(proc.wait(), timeout=15)
+        else:
+            await _consume_stdout()
+            await proc.wait()
+    except asyncio.TimeoutError:
+        timed_out = True
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+
+    stderr_str = await stderr_task
+    job["summary"] = messages[-1] if messages else ""
+    return raw_lines, stderr_str, timed_out
+
+
+async def execute_codex_job(
+    *,
+    tool: str,
+    args: list[str],
+    cwd: Path,
+    stdin_text: str | None,
+    timeout_sec: int,
+    include_git_status: bool,
+    model: str | None,
+    reasoning_effort: str | None,
+    provider_name: str | None,
+    task_preview: str = "",
+    title: str | None = None,
+    directive_note: str = "",
+    env: dict[str, str] | None = None,
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None,
+    ctx: Any = None,
+    job: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute Codex CLI, stream events/progress, and finalize the job record."""
+    if job is None:
+        job = _new_job_record(
+            tool,
+            cwd,
+            model,
+            reasoning_effort,
+            provider_name,
+            task_preview=task_preview,
+            title=title,
+            directive_note=directive_note,
+        )
+
+    if not Path(CODEX_BIN).is_file():
+        job["status"] = "failed"
+        job["finished_at"] = time.time()
+        job["errors"].append(f"Codex binary not found at {CODEX_BIN}")
+        _persist_job(job)
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+        return {
+            "ok": False,
+            "job_id": job["job_id"],
+            "log_file": job["log_file"],
+            "md_log_file": job["md_log_file"],
+            "error": job["errors"][-1],
+        }
+
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            CODEX_BIN,
+            *args,
+            cwd=str(cwd),
+            env=env,
+            stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STREAM_LINE_LIMIT,
+        )
+        _PROCS[job["job_id"]] = proc
+
+        if stdin_text is not None and proc.stdin is not None:
+            proc.stdin.write(stdin_text.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
+
+        raw_lines, stderr_str, timed_out = await _stream_codex_process(proc, job, cwd, ctx, timeout_sec)
+        job["exit_code"] = proc.returncode
+        job["finished_at"] = time.time()
+
+        if job["status"] == "cancelled":
+            pass
+        elif timed_out:
+            job["status"] = "timed_out"
+            job["errors"].append(f"Codex execution timed out after {timeout_sec}s")
+        elif proc.returncode == 0:
+            job["status"] = "completed"
+        else:
+            job["status"] = "failed"
+            if stderr_str:
+                job["stderr_tail"] = stderr_str[-1500:]
+
+        if include_git_status:
+            git_stat, git_files, git_diff = await _collect_git_details(cwd)
+            if git_stat is not None:
+                job["git_status"] = git_stat
+            if git_files:
+                job["changed_files"] = git_files
+            if git_diff:
+                job["diff_preview"] = git_diff
+
+        if not job["summary"] and job["status"] == "completed" and raw_lines:
+            job["raw_tail"] = "\n".join(raw_lines)[-1500:]
+
+        _persist_job(job)
+
+        response: dict[str, Any] = {
+            "ok": job["status"] == "completed",
+            "status": job["status"],
+            "job_id": job["job_id"],
+            "title": job.get("title"),
+            "log_file": job["log_file"],
+            "md_log_file": job["md_log_file"],
+            "exit_code": job["exit_code"],
+            "elapsed_sec": round(job["finished_at"] - job["started_at"], 2),
+            "thread_id": job["thread_id"],
+            "summary": job["summary"],
+            "usage": job["usage"],
+        }
+        if job["git_status"] is not None:
+            response["git_status"] = job["git_status"]
+        if job["changed_files"]:
+            response["changed_files"] = job["changed_files"]
+        if job["errors"]:
+            response["errors"] = job["errors"]
+        if job.get("stderr_tail"):
+            response["stderr_tail"] = job["stderr_tail"]
+        if job.get("raw_tail"):
+            response["raw_tail"] = job["raw_tail"]
+        return response
+    except BaseException:
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+        job["status"] = "cancelled" if isinstance(sys.exc_info()[1], asyncio.CancelledError) else "failed"
+        job["finished_at"] = time.time()
+        _persist_job(job)
+        raise
+    finally:
+        _PROCS.pop(job["job_id"], None)
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+
+
+def start_codex_background_job(
+    *,
+    tool: str,
+    args: list[str],
+    cwd: Path,
+    stdin_text: str | None,
+    timeout_sec: int,
+    include_git_status: bool,
+    model: str | None,
+    reasoning_effort: str | None,
+    provider_name: str | None,
+    task_preview: str = "",
+    title: str | None = None,
+    directive_note: str = "",
+    env: dict[str, str] | None = None,
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None,
+) -> dict[str, Any]:
+    """Launch a Codex execution job in the background and return its handle immediately."""
+    job = _new_job_record(
+        tool,
+        cwd,
+        model,
+        reasoning_effort,
+        provider_name,
+        task_preview=task_preview,
+        title=title,
+        directive_note=directive_note,
+    )
+    job_id = job["job_id"]
+
+    async def _runner() -> None:
+        try:
+            await execute_codex_job(
+                tool=tool,
+                args=args,
+                cwd=cwd,
+                stdin_text=stdin_text,
+                timeout_sec=timeout_sec,
+                include_git_status=include_git_status,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                provider_name=provider_name,
+                task_preview=task_preview,
+                title=title,
+                directive_note=directive_note,
+                env=env,
+                tmp_dir=tmp_dir,
+                ctx=None,
+                job=job,
+            )
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            job["status"] = "failed"
+            job["finished_at"] = time.time()
+            job["errors"].append(str(exc))
+            _persist_job(job)
+
+    task = asyncio.create_task(_runner(), name=f"codex-job-{job_id}")
+    _TASKS[job_id] = task
+    task.add_done_callback(lambda _t, jid=job_id: _TASKS.pop(jid, None))
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "title": job["title"],
+        "status": "running",
+        "log_file": job["log_file"],
+        "md_log_file": job["md_log_file"],
+    }
+
+
+def _load_job_record(job_id: str) -> dict[str, Any] | None:
+    if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+        return None
+    if job_id in _JOBS:
+        rec = dict(_JOBS[job_id])
+        rec["elapsed_sec"] = round((rec.get("finished_at") or time.time()) - rec["started_at"], 2)
+        return rec
+    disk_path = (JOBS_DIR / f"{job_id}.json").resolve()
+    if disk_path.parent != JOBS_DIR.resolve():
+        return None
+    if disk_path.is_file():
+        return json.loads(disk_path.read_text(encoding="utf-8"))
+    return None
+
+
+def get_job_status(job_id: str, tail_events: int = 10) -> dict[str, Any]:
+    """Return a compact job snapshot for LLM consumption (excludes heavy full_events/diff)."""
+    rec = _load_job_record(job_id)
+    if rec is None:
+        return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+    events = rec.get("recent_events") or []
+    rec["recent_events"] = events[-max(1, tail_events) :] if tail_events > 0 else []
+    rec.pop("full_events", None)
+    rec.pop("diff_preview", None)
+    if isinstance(rec.get("changed_files"), list):
+        rec["changed_files"] = [
+            {k: v for k, v in cf.items() if k != "patch"} if isinstance(cf, dict) else cf
+            for cf in rec["changed_files"]
+        ]
+    rec["ok"] = rec["status"] in ("running", "completed")
+    return rec
+
+
+async def wait_for_job(job_id: str, timeout_sec: int = 120) -> dict[str, Any]:
+    """Await completion of an active background job up to `timeout_sec` (<= 150s)."""
+    if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+        return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+    task = _TASKS.get(job_id)
+    if task is not None and not task.done():
+        bounded = min(max(1, int(timeout_sec)), 150)
+        with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=bounded)
+    return get_job_status(job_id, tail_events=12)
+
+
+async def cancel_job(job_id: str) -> dict[str, Any]:
+    rec = _JOBS.get(job_id)
+    proc = _PROCS.get(job_id)
+    task = _TASKS.get(job_id)
+
+    if rec is None:
+        disk_rec = _load_job_record(job_id)
+        if disk_rec is None:
+            return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+        return {"ok": False, "status": disk_rec.get("status"), "error": "Job is not running in this process"}
+
+    if rec["status"] != "running":
+        return {"ok": True, "job_id": job_id, "status": rec["status"], "message": "Job already finished"}
+
+    rec["status"] = "cancelled"
+    if proc is not None and proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    rec["finished_at"] = rec.get("finished_at") or time.time()
+    _persist_job(rec)
+    return get_job_status(job_id, tail_events=5)
+
+
+def list_jobs(limit: int = 10) -> list[dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    if JOBS_DIR.is_dir():
+        for path in JOBS_DIR.glob("*.json"):
+            with contextlib.suppress(Exception):
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("job_id"):
+                    by_id[data["job_id"]] = data
+    for jid, data in _JOBS.items():
+        snap = dict(data)
+        snap["elapsed_sec"] = round((snap.get("finished_at") or time.time()) - snap["started_at"], 2)
+        by_id[jid] = snap
+
+    items = sorted(by_id.values(), key=lambda x: x.get("started_at", 0), reverse=True)[: max(1, limit)]
+    return [
+        {
+            "job_id": item.get("job_id"),
+            "title": item.get("title") or _derive_job_title(None, item.get("task_preview") or "", item.get("tool") or "codex"),
+            "status": item.get("status"),
+            "tool": item.get("tool"),
+            "model": item.get("model"),
+            "reasoning_effort": item.get("reasoning_effort"),
+            "provider_name": item.get("provider_name"),
+            "elapsed_sec": item.get("elapsed_sec"),
+            "started_at": item.get("started_at"),
+            "thread_id": item.get("thread_id"),
+            "cwd": item.get("cwd"),
+            "log_file": item.get("log_file"),
+            "md_log_file": item.get("md_log_file"),
+            "event_count": len(item.get("full_events") or item.get("recent_events") or []),
+            "changed_files_count": len(item.get("changed_files") or []),
+        }
+        for item in items
+    ]
+
+
+def get_monitor_snapshot(job_id: str | None = None, limit: int = 15) -> dict[str, Any]:
+    """Return full rich payload for the Codex Monitor MCP App UI."""
+    jobs = list_jobs(limit=limit)
+    selected_id = job_id
+    if not selected_id and jobs:
+        running = next((j["job_id"] for j in jobs if j.get("status") == "running"), None)
+        selected_id = running or jobs[0].get("job_id")
+    selected = _load_job_record(selected_id) if selected_id else None
+    return {
+        "jobs": jobs,
+        "selected_job_id": selected_id,
+        "selected_job": selected,
+    }

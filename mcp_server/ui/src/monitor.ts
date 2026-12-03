@@ -1,0 +1,879 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod/v4';
+
+interface FileHunk {
+  start_line: number;
+  count: number;
+  header?: string;
+}
+
+interface ChangedFile {
+  status: string;
+  path: string;
+  abs_path: string;
+  added?: number;
+  removed?: number;
+  hunks?: FileHunk[];
+  patch?: string;
+}
+
+interface FullEvent {
+  step: number;
+  ts: number;
+  kind: string;
+  detail: string;
+}
+
+interface JobSummary {
+  job_id: string;
+  title?: string;
+  status: string;
+  tool?: string;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  provider_name?: string | null;
+  elapsed_sec?: number;
+  event_count?: number;
+  changed_files_count?: number;
+}
+
+interface JobDetail extends JobSummary {
+  cwd?: string;
+  thread_id?: string | null;
+  task_preview?: string;
+  directive_note?: string;
+  full_events?: FullEvent[];
+  changed_files?: ChangedFile[];
+  diff_preview?: string;
+  summary?: string;
+  errors?: string[];
+  usage?: {
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    output_tokens?: number;
+    reasoning_output_tokens?: number;
+  } | null;
+}
+
+interface DefaultsConfig {
+  policy_mode: 'auto' | 'fallback' | 'strict';
+  model: string | null;
+  reasoning_effort: string | null;
+  provider_name: string | null;
+}
+
+interface CapabilitiesInfo {
+  active?: {
+    model?: string | null;
+    provider_name?: string | null;
+    model_reasoning_effort?: string | null;
+  };
+  catalog_models?: Array<{ slug?: string | null; supported_reasoning_levels?: string[] }>;
+  cc_switch_providers?: Array<{ name: string; model?: string | null; is_current?: boolean }>;
+  available_efforts?: string[];
+}
+
+interface MonitorSnapshot {
+  jobs?: JobSummary[];
+  selected_job_id?: string | null;
+  selected_job?: JobDetail | null;
+  defaults?: DefaultsConfig;
+  capabilities?: CapabilitiesInfo;
+}
+
+type FilterMode = 'key' | 'all' | 'reasoning' | 'errors';
+
+const root = document.getElementById('app')!;
+const app = new App({ name: 'Codex Monitor', version: '1.1.0' });
+
+let snapshot: MonitorSnapshot = { jobs: [], selected_job_id: null, selected_job: null };
+let pollTimer: number | null = null;
+let inFlight = false;
+let steerDraft = '';
+let statusNotice = '';
+let filterMode: FilterMode = 'all';
+let autoFollow = true;
+let lastRenderSignature = '';
+const expandedSteps = new Set<string>();
+const expandedDiffs = new Set<string>();
+
+function esc(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function fmtTime(ts: number): string {
+  try {
+    return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour12: false });
+  } catch {
+    return '';
+  }
+}
+
+function pathToFileUri(absPath: string): string {
+  const encoded = absPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return `file://${encoded.startsWith('/') ? encoded : `/${encoded}`}`;
+}
+
+function renderInlineMd(escapedLine: string): string {
+  return escapedLine
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+}
+
+function renderMarkdown(raw: string): string {
+  const text = (raw || '').trim();
+  if (!text) return '';
+  const blocks = text.split(/```/);
+  const out: string[] = [];
+
+  for (let i = 0; i < blocks.length; i++) {
+    if (i % 2 === 1) {
+      const codeLines = blocks[i].split('\n');
+      if (codeLines.length > 1 && /^[a-zA-Z0-9_-]{1,20}$/.test(codeLines[0].trim())) {
+        codeLines.shift();
+      }
+      out.push(`<pre>${esc(codeLines.join('\n').trim())}</pre>`);
+      continue;
+    }
+
+    const lines = blocks[i].split('\n');
+    let inList = false;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        if (inList) {
+          out.push('</ul>');
+          inList = false;
+        }
+        continue;
+      }
+      const escaped = renderInlineMd(esc(line));
+      if (line.startsWith('### ')) {
+        if (inList) {
+          out.push('</ul>');
+          inList = false;
+        }
+        out.push(`<h4>${renderInlineMd(esc(line.slice(4)))}</h4>`);
+      } else if (line.startsWith('## ') || line.startsWith('# ')) {
+        if (inList) {
+          out.push('</ul>');
+          inList = false;
+        }
+        out.push(`<h3>${renderInlineMd(esc(line.replace(/^#{1,3}\s+/, '')))}</h3>`);
+      } else if (line.startsWith('- ') || line.startsWith('* ')) {
+        if (!inList) {
+          out.push('<ul>');
+          inList = true;
+        }
+        out.push(`<li>${renderInlineMd(esc(line.slice(2)))}</li>`);
+      } else {
+        if (inList) {
+          out.push('</ul>');
+          inList = false;
+        }
+        out.push(`<p>${escaped}</p>`);
+      }
+    }
+    if (inList) out.push('</ul>');
+  }
+  return out.join('');
+}
+
+function renderColoredDiff(patch: string): string {
+  if (!patch) return '<div class="muted" style="padding:6px 8px;">暂无行级 diff 详情</div>';
+  return patch
+    .split('\n')
+    .map((line) => {
+      let cls = 'diff-line';
+      if (line.startsWith('+') && !line.startsWith('+++')) cls += ' diff-add';
+      else if (line.startsWith('-') && !line.startsWith('---')) cls += ' diff-del';
+      else if (line.startsWith('@@')) cls += ' diff-hunk';
+      return `<div class="${cls}">${esc(line)}</div>`;
+    })
+    .join('');
+}
+
+function cleanShellCmd(raw: string): string {
+  const firstLine = raw.split('\n')[0].replace(/^\$\s*/, '').trim();
+  const zshMatch = firstLine.match(/^\/bin\/(?:z|ba)?sh\s+-lc\s+['"](.+?)['"](\s+\(exit=\d+\))?$/);
+  return zshMatch ? `${zshMatch[1]}${zshMatch[2] || ''}` : firstLine;
+}
+
+function humanizeStep(ev: FullEvent): { badge: string; title: string; isMarkdown: boolean } {
+  if (ev.kind === 'reasoning') {
+    const first = ev.detail.replace(/\*\*/g, '').split('\n')[0].trim();
+    return { badge: '思考', title: first || '推理分析', isMarkdown: true };
+  }
+  if (ev.kind === 'agent_message') {
+    const first = ev.detail.replace(/[#*`]/g, '').split('\n')[0].trim();
+    return { badge: '结论', title: first || '阶段输出', isMarkdown: true };
+  }
+  if (ev.kind.startsWith('command.')) {
+    const cmd = cleanShellCmd(ev.detail);
+    const shortCmd = cmd.length > 68 ? `${cmd.slice(0, 65)}...` : cmd;
+    return { badge: ev.kind === 'command.started' ? '执行中' : '命令', title: shortCmd, isMarkdown: false };
+  }
+  if (ev.kind.startsWith('file.')) {
+    return { badge: '文件', title: ev.detail.split('\n')[0].trim() || '文件变更', isMarkdown: false };
+  }
+  if (ev.kind === 'error') {
+    return { badge: '错误', title: ev.detail.split('\n')[0].trim(), isMarkdown: false };
+  }
+  if (ev.kind === 'thread.started') return { badge: '会话', title: ev.detail, isMarkdown: false };
+  if (ev.kind === 'turn.completed') return { badge: '完成', title: ev.detail, isMarkdown: false };
+  return { badge: ev.kind, title: ev.detail.split('\n')[0].trim(), isMarkdown: false };
+}
+
+function buildRenderSignature(snap: MonitorSnapshot): string {
+  const job = snap.selected_job;
+  const jobsKey = (snap.jobs || []).map((j) => `${j.job_id}:${j.status}:${j.event_count}`).join('|');
+  const defKey = JSON.stringify(snap.defaults || {});
+  if (!job) return `empty|${jobsKey}|${defKey}|${statusNotice}`;
+  const evs = job.full_events || [];
+  const lastStep = evs.length ? evs[evs.length - 1].step : 0;
+  return [
+    jobsKey,
+    defKey,
+    job.job_id,
+    job.status,
+    lastStep,
+    evs.length,
+    (job.changed_files || []).length,
+    (job.summary || '').length,
+    (job.diff_preview || '').length,
+    filterMode,
+    statusNotice,
+  ].join('#');
+}
+
+function filterEvents(events: FullEvent[]): FullEvent[] {
+  const ordered = [...events].reverse();
+  if (filterMode === 'reasoning') return ordered.filter((e) => e.kind === 'reasoning' || e.kind === 'agent_message');
+  if (filterMode === 'errors') return ordered.filter((e) => e.kind === 'error' || e.detail.includes('(exit=1)'));
+  if (filterMode === 'key') {
+    return ordered.filter(
+      (e) =>
+        e.kind === 'command.completed' ||
+        e.kind === 'file.completed' ||
+        e.kind === 'agent_message' ||
+        e.kind === 'error' ||
+        e.kind === 'turn.completed',
+    );
+  }
+  return ordered.filter((e, idx) => {
+    if (e.kind !== 'command.started') return true;
+    const newer = ordered[idx - 1];
+    return !(newer && newer.kind === 'command.completed');
+  });
+}
+
+function syncPolling(): void {
+  const anyRunning =
+    snapshot.selected_job?.status === 'running' ||
+    (snapshot.jobs || []).some((j) => j.status === 'running');
+
+  if (anyRunning && pollTimer === null) {
+    pollTimer = window.setInterval(() => {
+      void refreshSnapshot(snapshot.selected_job_id ?? undefined);
+    }, 1500);
+  } else if (!anyRunning && pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+async function refreshSnapshot(jobId?: string, forceRender = false): Promise<void> {
+  if (inFlight) return;
+  inFlight = true;
+  try {
+    const res = await app.callServerTool({
+      name: 'codex_monitor_snapshot',
+      arguments: jobId ? { job_id: jobId } : {},
+    });
+    if (res.structuredContent) {
+      snapshot = res.structuredContent as MonitorSnapshot;
+      render(forceRender);
+      syncPolling();
+    }
+  } catch (err) {
+    statusNotice = `刷新失败: ${err instanceof Error ? err.message : String(err)}`;
+    render(true);
+  } finally {
+    inFlight = false;
+  }
+}
+
+async function savePolicyDefaults(
+  policyMode: 'auto' | 'fallback' | 'strict',
+  providerName: string,
+  model: string,
+  effort: string,
+): Promise<void> {
+  if (inFlight) return;
+  inFlight = true;
+  statusNotice = '正在保存控制策略...';
+  render(true);
+  try {
+    const res = await app.callServerTool({
+      name: 'codex_set_defaults',
+      arguments: {
+        policy_mode: policyMode,
+        provider_name: providerName || null,
+        model: model || null,
+        reasoning_effort: effort || null,
+      },
+    });
+    if (res.structuredContent) {
+      snapshot = res.structuredContent as MonitorSnapshot;
+      statusNotice = `已生效：${policyMode}（模型=${model || '默认'}，强度=${effort || '默认'}）`;
+    }
+    const caps = app.getHostCapabilities();
+    if (caps?.updateModelContext) {
+      const ctxText =
+        policyMode === 'auto'
+          ? 'Codex Worker policy reset to adaptive auto mode.'
+          : `Codex Worker policy=${policyMode}: provider=${providerName || 'active'}, model=${model || 'active'}, reasoning_effort=${effort || 'active'}.`;
+      await app.updateModelContext({ content: [{ type: 'text', text: ctxText }] });
+    }
+  } catch (err) {
+    statusNotice = `保存失败: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    inFlight = false;
+    render(true);
+  }
+}
+
+async function cancelCurrentJob(jobId: string): Promise<void> {
+  if (inFlight) return;
+  inFlight = true;
+  statusNotice = '正在中止 Codex 进程...';
+  render(true);
+  try {
+    const res = await app.callServerTool({
+      name: 'codex_app_cancel',
+      arguments: { job_id: jobId },
+    });
+    if (res.structuredContent) {
+      snapshot = res.structuredContent as MonitorSnapshot;
+      statusNotice = `已中止任务 ${jobId}`;
+    }
+  } catch (err) {
+    statusNotice = `中止失败: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    inFlight = false;
+    render(true);
+    syncPolling();
+  }
+}
+
+async function openWorkspaceFile(absPath: string): Promise<void> {
+  const uri = pathToFileUri(absPath);
+  try {
+    const reqPayload = {
+      method: 'com.google.antigravity/toggle-aux-pane',
+      params: { tabType: 'fileView', uri },
+    } as unknown as Parameters<typeof app.request>[0];
+    const res = await app.request(
+      reqPayload,
+      z.object({ isError: z.boolean().optional() }).passthrough(),
+    );
+    if (res?.isError) {
+      statusNotice = `无法在当前视图打开文件: ${absPath}`;
+      render(true);
+    }
+  } catch {
+    statusNotice = '当前表面不支持侧边栏打开文件（请在对话侧边栏打开）';
+    render(true);
+  }
+}
+
+async function notifyGemini(text: string): Promise<void> {
+  try {
+    const res = await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text }],
+    });
+    if (res.isError) {
+      statusNotice = '发送消息被宿主拒绝';
+    } else {
+      steerDraft = '';
+      statusNotice = '已通知主对话 Gemini';
+    }
+  } catch (err) {
+    statusNotice = `发送失败: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  render(true);
+}
+
+function renderControlDeck(): string {
+  const def = snapshot.defaults || { policy_mode: 'auto', model: null, reasoning_effort: null, provider_name: null };
+  const caps = snapshot.capabilities || {};
+  const providers = caps.cc_switch_providers || [];
+  const models = new Set<string>();
+  if (caps.active?.model) models.add(caps.active.model);
+  for (const m of caps.catalog_models || []) {
+    if (m.slug) models.add(m.slug);
+  }
+  for (const p of providers) {
+    if (p.model) models.add(p.model);
+  }
+  const efforts = caps.available_efforts?.length
+    ? caps.available_efforts
+    : ['low', 'medium', 'high', 'xhigh', 'max'];
+
+  const modeOptions = [
+    ['auto', 'Auto (按任务自适应)'],
+    ['fallback', 'Fallback (个人缺省兜底)'],
+    ['strict', 'Strict (强制硬锁定)'],
+  ]
+    .map(([v, label]) => `<option value="${v}" ${def.policy_mode === v ? 'selected' : ''}>${label}</option>`)
+    .join('');
+
+  const providerOptions = [
+    `<option value="" ${!def.provider_name ? 'selected' : ''}>当前激活线路 (${esc(caps.active?.provider_name || 'default')})</option>`,
+    ...providers.map(
+      (p) => `<option value="${esc(p.name)}" ${def.provider_name === p.name ? 'selected' : ''}>${esc(p.name)}</option>`,
+    ),
+  ].join('');
+
+  const modelOptions = [
+    `<option value="" ${!def.model ? 'selected' : ''}>跟随配置 (${esc(caps.active?.model || 'default')})</option>`,
+    ...Array.from(models).map(
+      (m) => `<option value="${esc(m)}" ${def.model === m ? 'selected' : ''}>${esc(m)}</option>`,
+    ),
+  ].join('');
+
+  const effortOptions = [
+    `<option value="" ${!def.reasoning_effort ? 'selected' : ''}>跟随默认 (${esc(caps.active?.model_reasoning_effort || 'default')})</option>`,
+    ...efforts.map(
+      (e) => `<option value="${esc(e)}" ${def.reasoning_effort === e ? 'selected' : ''}>${esc(e)}</option>`,
+    ),
+  ].join('');
+
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span class="card-title-main">模型与思考强度控制栏</span>
+        <span class="badge badge-${def.policy_mode === 'strict' ? 'running' : 'completed'}">${esc(def.policy_mode)}</span>
+      </div>
+      <div class="deck-grid">
+        <div class="deck-field">
+          <label for="deck-mode">策略模式</label>
+          <select id="deck-mode" class="select">${modeOptions}</select>
+        </div>
+        <div class="deck-field">
+          <label for="deck-effort">思考强度</label>
+          <select id="deck-effort" class="select">${effortOptions}</select>
+        </div>
+        <div class="deck-field">
+          <label for="deck-model">模型</label>
+          <select id="deck-model" class="select">${modelOptions}</select>
+        </div>
+        <div class="deck-field">
+          <label for="deck-provider">线路 (cc-switch)</label>
+          <select id="deck-provider" class="select">${providerOptions}</select>
+        </div>
+        <div>
+          <button id="btn-apply-deck" class="btn btn-primary" style="width:100%;">应用设置</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function render(force = false): void {
+  const sig = buildRenderSignature(snapshot);
+  const job = snapshot.selected_job;
+
+  if (!force && sig === lastRenderSignature) {
+    const elapsedEl = document.getElementById('meta-elapsed');
+    if (elapsedEl && job) elapsedEl.textContent = `${job.elapsed_sec ?? 0}s`;
+    return;
+  }
+
+  const prevWinY = window.scrollY;
+  const prevTimeline = document.getElementById('timeline-box');
+  const prevTimelineTop = prevTimeline ? prevTimeline.scrollTop : 0;
+  const prevTimelineHeight = prevTimeline ? prevTimeline.scrollHeight : 0;
+  const activeEl = document.activeElement as HTMLElement | null;
+  const wasSteerFocused = activeEl?.id === 'steer-input';
+  const steerSelStart = wasSteerFocused ? (activeEl as HTMLTextAreaElement).selectionStart : null;
+  const steerSelEnd = wasSteerFocused ? (activeEl as HTMLTextAreaElement).selectionEnd : null;
+
+  lastRenderSignature = sig;
+  const jobs = snapshot.jobs || [];
+  const caps = app.getHostCapabilities();
+  const canMessage = Boolean(caps?.message);
+
+  const jobOptions = jobs
+    .map((j) => {
+      const selected = j.job_id === snapshot.selected_job_id ? 'selected' : '';
+      const shortTitle = j.title || j.job_id.slice(0, 8);
+      return `<option value="${esc(j.job_id)}" ${selected}>[${esc(j.status)}] ${esc(shortTitle)} · ${j.elapsed_sec ?? 0}s</option>`;
+    })
+    .join('');
+
+  if (!job) {
+    root.innerHTML = `
+      <div class="shell">
+        <div class="topbar">
+          <div class="title-row">Codex Monitor</div>
+          <div class="controls"><button id="btn-refresh" class="btn">刷新</button></div>
+        </div>
+        ${renderControlDeck()}
+        ${statusNotice ? `<div class="muted">${esc(statusNotice)}</div>` : ''}
+        <div class="card">
+          <div class="muted">暂无 Codex 执行记录。在对话中派发 <code>codex_start</code> 或 <code>codex_run</code> 后，这里将实时显示每一步命令、行级 Diff 与指令。</div>
+        </div>
+      </div>
+    `;
+    bindDeckHandlers();
+    document.getElementById('btn-refresh')?.addEventListener('click', () => void refreshSnapshot(undefined, true));
+    return;
+  }
+
+  const allEvents = job.full_events || [];
+  const latestRaw = allEvents.length ? allEvents[allEvents.length - 1] : null;
+  const latestHuman = latestRaw ? humanizeStep(latestRaw) : null;
+  const bannerText =
+    job.status === 'running'
+      ? latestHuman
+        ? `当前动作 [${latestHuman.badge}]：${latestHuman.title}`
+        : '等待 Codex 输出首批事件...'
+      : `任务状态：${job.status}（共 ${allEvents.length} 步，耗时 ${job.elapsed_sec ?? 0}s）`;
+
+  const visibleEvents = filterEvents(allEvents);
+  const timelineHtml = visibleEvents.length
+    ? visibleEvents
+        .map((ev) => {
+          const key = `${job.job_id}:${ev.step}`;
+          const info = humanizeStep(ev);
+          const defaultOpen = ev.kind === 'agent_message' || ev.kind === 'error';
+          const isOpen = expandedSteps.has(key) || (defaultOpen && ev.step === visibleEvents[0].step) ? 'open' : '';
+          const bodyHtml = info.isMarkdown
+            ? `<div class="md-box" style="margin-top:6px;">${renderMarkdown(ev.detail)}</div>`
+            : `<pre class="step-body">${esc(ev.detail)}</pre>`;
+          return `
+            <details class="step" data-step-key="${esc(key)}" ${isOpen}>
+              <summary>
+                <span class="step-head">
+                  <span class="step-kind">#${esc(ev.step)} ${esc(info.badge)}</span>
+                  <span class="step-title">${esc(info.title)}</span>
+                </span>
+                <span class="step-time">${esc(fmtTime(ev.ts))}</span>
+              </summary>
+              ${bodyHtml}
+            </details>
+          `;
+        })
+        .join('')
+    : '<div class="muted">当前过滤条件下暂无匹配步骤</div>';
+
+  const files = job.changed_files || [];
+  const filesHtml = files.length
+    ? files
+        .map((f) => {
+          const diffKey = `${job.job_id}:${f.path}`;
+          const isDiffOpen = expandedDiffs.has(diffKey);
+          const hasStats = typeof f.added === 'number' || typeof f.removed === 'number';
+          const statsHtml = hasStats
+            ? `<span class="stat-add">+${f.added ?? 0}</span><span class="stat-del">-${f.removed ?? 0}</span>`
+            : '';
+          const hunksText = (f.hunks || [])
+            .slice(0, 4)
+            .map((h) => `L${h.start_line}${h.count > 1 ? `-${h.start_line + h.count - 1}` : ''}`)
+            .join(', ');
+          return `
+            <div class="file-item">
+              <div class="file-row">
+                <div class="file-meta">
+                  <span class="file-path"><code>${esc(f.status)}</code> ${esc(f.path)}</span>
+                  ${statsHtml}
+                  ${hunksText ? `<span class="hunk-pill">${esc(hunksText)}</span>` : ''}
+                </div>
+                <div class="controls">
+                  ${f.patch ? `<button class="btn btn-toggle-diff" data-diff-key="${esc(diffKey)}">${isDiffOpen ? '收起 Diff' : 'Diff'}</button>` : ''}
+                  <button class="btn btn-open-file" data-abs="${esc(f.abs_path)}">Open</button>
+                </div>
+              </div>
+              ${isDiffOpen && f.patch ? `<div class="diff-box">${renderColoredDiff(f.patch)}</div>` : ''}
+            </div>
+          `;
+        })
+        .join('')
+    : '<div class="muted">暂无文件改动记录</div>';
+
+  const usage = job.usage;
+  const tokenText = usage
+    ? `in=${usage.input_tokens ?? 0} (cached=${usage.cached_input_tokens ?? 0}), out=${usage.output_tokens ?? 0}`
+    : '-';
+
+  root.innerHTML = `
+    <div class="shell">
+      <div class="topbar">
+        <div class="title-row">
+          <span>Codex Monitor</span>
+          <span class="badge badge-${esc(job.status)}">${esc(job.status)}</span>
+        </div>
+        <div class="controls">
+          <select id="job-select" class="select">${jobOptions}</select>
+          <button id="btn-refresh" class="btn">刷新</button>
+          ${job.status === 'running' ? '<button id="btn-stop" class="btn btn-danger">Stop</button>' : ''}
+        </div>
+      </div>
+
+      ${renderControlDeck()}
+
+      <div class="live-banner">
+        <span class="live-banner-text">${esc(bannerText)}</span>
+        <div class="controls">
+          ${
+            canMessage && job.status !== 'running'
+              ? '<button id="btn-notify-done" class="btn btn-primary">通知 Gemini 验收</button>'
+              : ''
+          }
+          <button id="btn-follow" class="btn ${autoFollow ? 'btn-active' : ''}">
+            ${autoFollow ? '跟随最新: 开' : '回到最新 ↑'}
+          </button>
+        </div>
+      </div>
+
+      ${statusNotice ? `<div class="muted">${esc(statusNotice)}</div>` : ''}
+
+      <div class="card">
+        <div class="card-title">
+          <span class="card-title-main">${esc(job.title || job.job_id)}</span>
+          <span class="cwd-pill">job: ${esc(job.job_id)} · thread: ${esc(job.thread_id || '-')}</span>
+        </div>
+        <div class="meta-grid">
+          <div class="meta-item"><div class="meta-label">Model / Effort</div><div class="meta-value">${esc(job.model || 'active')} · ${esc(job.reasoning_effort || 'default')}</div></div>
+          <div class="meta-item"><div class="meta-label">Provider</div><div class="meta-value">${esc(job.provider_name || 'cc-switch active')}</div></div>
+          <div class="meta-item"><div class="meta-label">Elapsed</div><div id="meta-elapsed" class="meta-value">${esc(job.elapsed_sec ?? 0)}s</div></div>
+          <div class="meta-item"><div class="meta-label">Tokens</div><div class="meta-value">${esc(tokenText)}</div></div>
+        </div>
+      </div>
+
+      ${
+        job.task_preview
+          ? `<div class="card">
+              <div class="card-title">
+                <span class="card-title-main">发给 Codex 的任务指令（Prompt）</span>
+                <span class="cwd-pill">${esc(job.directive_note ? '已附带去废话系统约束' : '')}</span>
+              </div>
+              <div class="md-box">${renderMarkdown(job.task_preview)}</div>
+              ${
+                job.directive_note
+                  ? `<details class="step" style="margin-top:6px;"><summary><span class="step-head"><span class="step-kind">系统约束</span><span class="step-title">查看附加的去防御性执行规则</span></span></summary><pre class="step-body">${esc(job.directive_note)}</pre></details>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+
+      ${
+        job.summary
+          ? `<div class="card"><div class="card-title"><span class="card-title-main">最终回报</span></div><div class="md-box">${renderMarkdown(job.summary)}</div></div>`
+          : ''
+      }
+
+      <div class="card">
+        <div class="card-title">
+          <span class="card-title-main">实时执行时间线（${visibleEvents.length}/${allEvents.length} 步）</span>
+          <span class="cwd-pill" title="${esc(job.cwd || '')}">${esc(job.cwd || '')}</span>
+        </div>
+        <div class="filter-row">
+          <button class="btn filter-btn ${filterMode === 'all' ? 'btn-active' : ''}" data-filter="all">全部</button>
+          <button class="btn filter-btn ${filterMode === 'key' ? 'btn-active' : ''}" data-filter="key">关键动作</button>
+          <button class="btn filter-btn ${filterMode === 'reasoning' ? 'btn-active' : ''}" data-filter="reasoning">思考与结论</button>
+          <button class="btn filter-btn ${filterMode === 'errors' ? 'btn-active' : ''}" data-filter="errors">仅报错</button>
+        </div>
+        <div id="timeline-box" class="timeline">${timelineHtml}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span class="card-title-main">改动文件与行级变化（${files.length}）</span></div>
+        <div class="file-list">${filesHtml}</div>
+      </div>
+
+      ${
+        job.errors && job.errors.length
+          ? `<div class="card"><div class="card-title"><span class="card-title-main">错误日志</span></div><pre class="step-body">${esc(job.errors.join('\n'))}</pre></div>`
+          : ''
+      }
+
+      ${
+        canMessage
+          ? `<div class="card">
+              <div class="card-title"><span class="card-title-main">人工纠偏（发回当前 Gemini 对话）</span></div>
+              <div class="steer-box">
+                <textarea id="steer-input" class="steer-input" placeholder="发现 Codex 改偏了？输入修正指令发给 Gemini...">${esc(steerDraft)}</textarea>
+                <button id="btn-steer" class="btn btn-primary">通知 Gemini</button>
+              </div>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+
+  bindDeckHandlers();
+
+  const timelineEl = document.getElementById('timeline-box');
+  if (timelineEl) {
+    if (autoFollow) {
+      timelineEl.scrollTop = 0;
+    } else if (prevTimelineHeight > 0) {
+      timelineEl.scrollTop = Math.max(0, prevTimelineTop + (timelineEl.scrollHeight - prevTimelineHeight));
+    }
+    timelineEl.addEventListener('scroll', () => {
+      const shouldFollow = timelineEl.scrollTop <= 12;
+      if (shouldFollow !== autoFollow) {
+        autoFollow = shouldFollow;
+        const btn = document.getElementById('btn-follow');
+        if (btn) {
+          btn.className = `btn ${autoFollow ? 'btn-active' : ''}`;
+          btn.textContent = autoFollow ? '跟随最新: 开' : '回到最新 ↑';
+        }
+      }
+    });
+  }
+
+  window.scrollTo(0, prevWinY);
+
+  document.getElementById('btn-follow')?.addEventListener('click', () => {
+    autoFollow = true;
+    const tl = document.getElementById('timeline-box');
+    if (tl) tl.scrollTop = 0;
+    render(true);
+  });
+
+  document.getElementById('btn-notify-done')?.addEventListener('click', () => {
+    void notifyGemini(`Codex 任务 \`${job.job_id}\`（${job.title || ''}）状态为 \`${job.status}\`，请查看结果并继续验收。`);
+  });
+
+  document.getElementById('job-select')?.addEventListener('change', (e) => {
+    autoFollow = true;
+    void refreshSnapshot((e.target as HTMLSelectElement).value, true);
+  });
+  document.getElementById('btn-refresh')?.addEventListener('click', () => {
+    void refreshSnapshot(job.job_id, true);
+  });
+  document.getElementById('btn-stop')?.addEventListener('click', () => {
+    void cancelCurrentJob(job.job_id);
+  });
+  document.querySelectorAll<HTMLButtonElement>('.filter-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.filter as FilterMode | undefined;
+      if (mode) {
+        filterMode = mode;
+        render(true);
+      }
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-toggle-diff').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.diffKey;
+      if (!key) return;
+      if (expandedDiffs.has(key)) expandedDiffs.delete(key);
+      else expandedDiffs.add(key);
+      render(true);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-open-file').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const abs = btn.dataset.abs;
+      if (abs) void openWorkspaceFile(abs);
+    });
+  });
+  document.querySelectorAll<HTMLDetailsElement>('details.step').forEach((el) => {
+    el.addEventListener('toggle', () => {
+      const key = el.dataset.stepKey;
+      if (!key) return;
+      if (el.open) expandedSteps.add(key);
+      else expandedSteps.delete(key);
+    });
+  });
+  const steerEl = document.getElementById('steer-input') as HTMLTextAreaElement | null;
+  if (steerEl) {
+    steerEl.addEventListener('input', () => {
+      steerDraft = steerEl.value;
+    });
+    if (wasSteerFocused) {
+      steerEl.focus();
+      if (steerSelStart !== null && steerSelEnd !== null) steerEl.setSelectionRange(steerSelStart, steerSelEnd);
+    }
+  }
+  document.getElementById('btn-steer')?.addEventListener('click', () => {
+    const note = steerDraft.trim();
+    if (!note) return;
+    void notifyGemini(
+      `[Codex Monitor 纠偏反馈] 任务 \`${job.job_id}\`（状态：${job.status}，模型：${job.model || 'default'}）：\n${note}\n\n请据此核查并修正后续执行方案。`,
+    );
+  });
+}
+
+function bindDeckHandlers(): void {
+  document.getElementById('btn-apply-deck')?.addEventListener('click', () => {
+    const mode = ((document.getElementById('deck-mode') as HTMLSelectElement | null)?.value || 'auto') as
+      | 'auto'
+      | 'fallback'
+      | 'strict';
+    const effort = (document.getElementById('deck-effort') as HTMLSelectElement | null)?.value || '';
+    const model = (document.getElementById('deck-model') as HTMLSelectElement | null)?.value || '';
+    const provider = (document.getElementById('deck-provider') as HTMLSelectElement | null)?.value || '';
+    void savePolicyDefaults(mode, provider, model, effort);
+  });
+}
+
+function applyThemeContext(ctx: { theme?: unknown; styles?: { variables?: unknown } } | undefined): void {
+  if (!ctx) return;
+  if (ctx.theme) applyDocumentTheme(ctx.theme as Parameters<typeof applyDocumentTheme>[0]);
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables as Parameters<typeof applyHostStyleVariables>[0]);
+  }
+}
+
+app.ontoolinput = () => {
+  statusNotice = '正在加载 Codex Monitor...';
+  render(true);
+};
+
+app.ontoolresult = (result) => {
+  statusNotice = '';
+  if (result.structuredContent) {
+    snapshot = result.structuredContent as MonitorSnapshot;
+    render(true);
+    syncPolling();
+  }
+};
+
+app.ontoolcancelled = () => {
+  statusNotice = '工具调用已取消';
+  render(true);
+};
+
+app.onhostcontextchanged = (ctx) => {
+  applyThemeContext(ctx);
+};
+
+async function init(): Promise<void> {
+  render(true);
+  await app.connect();
+  applyThemeContext(app.getHostContext());
+  if (!snapshot.jobs || snapshot.jobs.length === 0) {
+    await refreshSnapshot(undefined, true);
+  }
+}
+
+void init();

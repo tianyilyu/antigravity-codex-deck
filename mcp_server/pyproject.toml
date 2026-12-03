@@ -1,0 +1,8 @@
+[project]
+name = "codex-worker-mcp"
+version = "0.1.0"
+description = "FastMCP stdio bridge wrapping local Codex CLI for Antigravity orchestration"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+]

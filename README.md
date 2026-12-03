@@ -1,0 +1,141 @@
+# Antigravity Codex Deck
+
+[English](README.md) | [简体中文](README_ZH.md)
+
+**Antigravity Codex Deck** packages OpenAI Codex CLI as an async, sandboxed execution subagent for **Google Antigravity**, paired with a native **`Codex Monitor`** side-pane MCP App UI (`ui://codex-worker/monitor.html`) and a **3-mode deterministic Model / Reasoning Effort Control Deck**.
+
+Let **Gemini (Antigravity)** handle architecture, human-facing communication, and final review, while **Codex** handles heavy multi-file implementation, iterative test-fix loops, and independent read-only code reviews—with full live visibility and zero Node runtime dependency.
+
+---
+
+## Why Use This?
+
+1. **Escape Antigravity's 3-Minute MCP Deadline**: Synchronous MCP calls in Antigravity time out at 180 seconds. `codex_start` launches background tasks with **no hard wall-clock cutoff** (`timeout_sec=0`), streamed line-by-line to `~/.codex/worker_jobs/` and monitored live via `codex_status` or the **Codex Monitor** side pane.
+2. **No More Black-Box Waiting**: Open **Codex Monitor** in Antigravity's side pane (`aux_pane`) or left sidebar (`global`) to inspect the exact prompt sent, live reasoning steps, executed commands + stdout/stderr, changed files (`Open` directly in Antigravity), git diffs, token usage, **Stop** button, and **Send Steering to Gemini** feedback box.
+3. **Deterministic Model & Effort Controls (Not Just Prompt Wishful Thinking)**: Set `policy_mode` (`auto` | `fallback` | `strict`) directly from the **Codex Monitor** Control Deck bar. Choices persist atomically to `~/.codex/worker_defaults.json` (`0600`) and are enforced on the server via `-m` and `-c model_reasoning_effort=...`.
+4. **Universal + Optional `cc-switch` Multi-Relay Support**: Works out of the box with standard OpenAI API keys or ChatGPT CLI login (`~/.codex/config.toml`), and automatically discovers multiple relays/models/reasoning tiers if you use [`cc-switch`](https://github.com/farion1231/cc-switch).
+5. **Single-File MCP App (Zero Runtime Node Dependency)**: The UI is pre-bundled with `@modelcontextprotocol/ext-apps` into a self-contained HTML artifact (`mcp_server/ui/dist/monitor.html`) compliant with Antigravity's `default-src 'none'` CSP. Runtime requires only Python (`uv`).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U["Developer"] -->|"Task / Plan"| G["Gemini (Antigravity Orchestrator)"]
+    U <-->|"Model & Effort Lock / Stop / Steer"| UI["Codex Monitor (aux_pane MCP App)"]
+    G -->|"Concise Spec + codex_start / codex_run"| S["server.py (MCP Server + Policy Engine)"]
+    UI <-->|"1.5s Polling + Defaults API (app-only)"| S
+    S -->|"Reads config & defaults"| CFG["~/.codex/ (config.toml, worker_defaults.json, optional cc-switch.db)"]
+    S -->|"Streams JSONL"| R["runner.py -> ~/.codex/worker_jobs/<id>.json & .md"]
+    R -->|"codex exec / resume / review"| C["Codex CLI (read-only / workspace-write / --worktree)"]
+```
+
+---
+
+## 3-Mode Model & Reasoning Effort Policy
+
+Different users and tasks have different quota budgets. Instead of hardcoding a single effort level, **Codex Monitor** exposes three explicit server-enforced modes:
+
+| Mode | Behavior | Best For |
+| :--- | :--- | :--- |
+| **`auto`** *(Default)* | Respects whatever `model` / `reasoning_effort` Gemini selects per task complexity (or falls back to `~/.codex/config.toml`). | Balanced everyday use across mixed trivial and hard tasks. |
+| **`fallback`** | Uses Gemini's explicit parameters when provided; fills any omitted field with your personal preference from `worker_defaults.json`. | Setting a personal baseline (e.g., default `high` or `low`) while allowing per-task overrides. |
+| **`strict`** | Forces your locked `provider_name`, `model`, and `reasoning_effort` from `worker_defaults.json` on every Codex call, overriding caller arguments. | High-stakes debugging (`max`/`xhigh`) or strict quota conservation (`low`). |
+
+---
+
+## Prerequisites
+
+1. **Google Antigravity** (Desktop App or IDE).
+2. **Codex CLI** installed and authenticated:
+   * Either `codex` on `PATH` (`npm i -g @openai/codex` or `brew install codex`), **or** macOS ChatGPT desktop's bundled CLI, **or** set `CODEX_BIN=/path/to/codex`.
+   * Configured via `codex login`, `OPENAI_API_KEY`, `~/.codex/config.toml`, or `cc-switch`.
+3. **[`uv`](https://docs.astral.sh/uv/)** (`>= 0.5`) for isolated Python environment management.
+   *(Node.js is **only** needed if you edit and rebuild `mcp_server/ui/src/monitor.ts`.)*
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/tianyilyu/antigravity-codex-deck.git
+cd antigravity-codex-deck
+./scripts/install.sh
+```
+
+Then restart or refresh **Plugins / MCP Servers** in Antigravity:
+* Open **Codex Monitor** from the side-pane **`+`** menu or left sidebar;
+* Or ask Gemini in chat: *"Check Codex capabilities and use `codex-worker` to implement & test ..."*.
+
+<details>
+<summary>Alternative: Manual registration via <code>mcp_config.json</code> (without plugin symlink)</summary>
+
+If you prefer registering only the MCP server in `~/.gemini/config/mcp_config.json` (so tool names remain unprefixed) and pointing `~/.gemini/config/skills.json` at `skills/`:
+
+```json
+{
+  "mcpServers": {
+    "codex-worker": {
+      "command": "/ABSOLUTE/PATH/TO/antigravity-codex-deck/mcp_server/.venv/bin/python",
+      "args": [
+        "/ABSOLUTE/PATH/TO/antigravity-codex-deck/mcp_server/server.py"
+      ]
+    }
+  }
+}
+```
+
+</details>
+
+---
+
+## MCP Tools Reference
+
+### Model-Visible Tools
+
+| Tool | Purpose |
+| :--- | :--- |
+| `codex_capabilities` | Inspect active `config.toml`, model catalog, `available_efforts`, `defaults` policy, optional `cc-switch` providers, and optional `/v1/models` probe. |
+| `codex_start` | Launch a background Codex task (`timeout_sec=0` unlimited by default, optional `title`, `worktree=True`). Returns `job_id` immediately. |
+| `codex_status` | Poll compact live events, status, `changed_files`, and final `summary` by `job_id`. |
+| `codex_monitor` | Open or refresh the interactive **Codex Monitor** side-pane UI (`aux_pane` & `global`). |
+| `codex_run` | Synchronous execution (`timeout_sec=150` default) with MCP `notifications/progress` streaming for short tasks under 2 minutes. |
+| `codex_reply` | Continue an existing Codex conversation using `thread_id`. |
+| `codex_review` | Run a read-only code review on uncommitted changes, a branch diff, or a commit. |
+| `codex_cancel` | Terminate a running background job. |
+| `codex_list_jobs` | List recent and active jobs newest-first. |
+
+### App-Only Tools (`visibility: ["app"]`)
+
+Hidden from the LLM to save context tokens; invoked solely by **Codex Monitor**:
+* `codex_monitor_snapshot` — Fetch full timeline (`full_events`), `git diff` preview, `defaults`, and `capabilities`.
+* `codex_get_defaults` / `codex_set_defaults` — Read and atomically persist `~/.codex/worker_defaults.json` (`0600`).
+* `codex_app_cancel` — Stop a running job from the UI **Stop** button.
+
+---
+
+## Security & Privacy
+
+* **Secret Isolation**: `cc-switch.db` and `config.toml` credentials are never returned by `codex_capabilities` or `codex_monitor_snapshot`. Temporary alternate-provider `CODEX_HOME` directories are created with `0700`/`0600` permissions and cleaned up in `finally:`.
+* **Private Job Logs**: Execution snapshots (`*.json` and `*.md`) are written atomically to `~/.codex/worker_jobs` (`0700` dir, `0600` files) with strict hexadecimal `job_id` validation to block path traversal.
+* **Least-Privilege Sandboxing**: Defaults to `workspace-write` for edits and `read-only` for audits/reviews, with `approval_policy="never"` scoped inside Codex's sandbox.
+
+---
+
+## Development & Testing
+
+```bash
+# 1. Run Python unit tests
+uv sync --directory mcp_server
+uv run --directory mcp_server python -m unittest discover -s tests -v
+
+# 2. Rebuild & verify the single-file Codex Monitor UI (requires Node 20+)
+npm --prefix mcp_server/ui ci
+./mcp_server/ui/node_modules/.bin/tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict mcp_server/ui/src/monitor.ts
+npm --prefix mcp_server/ui run build
+```
+
+## License
+
+[MIT](LICENSE)

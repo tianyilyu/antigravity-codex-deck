@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies and run unit tests
+        run: |
+          uv sync --directory mcp_server --frozen
+          uv run --directory mcp_server python -m unittest discover -s tests -v
+
+      - name: Type-check, build, and verify Codex Monitor UI bundle
+        run: |
+          npm --prefix mcp_server/ui ci
+          ./mcp_server/ui/node_modules/.bin/tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict mcp_server/ui/src/monitor.ts
+          npm --prefix mcp_server/ui run build
+          python3 -c '
+          import pathlib, subprocess, tempfile
+          html = pathlib.Path("mcp_server/ui/dist/monitor.html").read_text(encoding="utf-8")
+          script = html.split("<script type=\"module\">", 1)[1].rsplit("</script>", 1)[0]
+          with tempfile.NamedTemporaryFile(suffix=".mjs", mode="w", delete=False) as f:
+              f.write(script)
+              path = f.name
+          subprocess.run(["node", "--check", path], check=True)
+          '
