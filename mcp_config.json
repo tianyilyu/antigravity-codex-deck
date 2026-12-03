@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "codex-worker": {
-      "command": "${PLUGIN_ROOT}/mcp_server/.venv/bin/python",
+      "command": "/bin/sh",
       "args": [
-        "${PLUGIN_ROOT}/mcp_server/server.py"
+        "${PLUGIN_ROOT}/scripts/run_server.sh"
       ]
     }
   }

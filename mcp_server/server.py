@@ -385,6 +385,7 @@ def _collect_capabilities(query_remote_models: bool = False) -> dict:
         "cc_switch_providers": _read_cc_switch_providers(include_secrets=False),
         "auth_configured": auth_configured,
         "available_efforts": available_efforts,
+        "worker_defaults": load_defaults(),
     }
 
     if query_remote_models and isinstance(active_provider_block, dict):

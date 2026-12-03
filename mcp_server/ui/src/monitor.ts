@@ -462,11 +462,28 @@ function renderControlDeck(): string {
     ),
   ].join('');
 
+  const quickPills = [
+    `<button type="button" class="btn btn-pill deck-quick-effort ${def.policy_mode === 'auto' ? 'btn-active' : ''}" data-effort="">auto</button>`,
+    ...efforts.map((e) => {
+      const active = def.policy_mode !== 'auto' && def.reasoning_effort === e;
+      return `<button type="button" class="btn btn-pill deck-quick-effort ${active ? 'btn-active' : ''}" data-effort="${esc(e)}">${esc(e)}</button>`;
+    }),
+  ].join('');
+
+  const effectiveNote =
+    def.policy_mode === 'auto'
+      ? '当前：自适应模式（由每次对话指令或 Codex 配置决定）'
+      : `下次任务${def.policy_mode === 'strict' ? '将强制锁定' : '将优先使用'}：模型=${def.model || caps.active?.model || 'default'} · 强度=${def.reasoning_effort || caps.active?.model_reasoning_effort || 'default'}`;
+
   return `
     <div class="card">
       <div class="card-title">
-        <span class="card-title-main">模型与思考强度控制栏</span>
+        <span class="card-title-main">模型与思考强度控制栏（发起前设置即时生效）</span>
         <span class="badge badge-${def.policy_mode === 'strict' ? 'running' : 'completed'}">${esc(def.policy_mode)}</span>
+      </div>
+      <div class="effort-pills">
+        <span class="effort-pills-label">一键强度:</span>
+        ${quickPills}
       </div>
       <div class="deck-grid">
         <div class="deck-field">
@@ -489,6 +506,7 @@ function renderControlDeck(): string {
           <button id="btn-apply-deck" class="btn btn-primary" style="width:100%;">应用设置</button>
         </div>
       </div>
+      <div class="deck-summary">${esc(effectiveNote)}</div>
     </div>
   `;
 }
@@ -590,7 +608,9 @@ function render(force = false): void {
           const hasStats = typeof f.added === 'number' || typeof f.removed === 'number';
           const statsHtml = hasStats
             ? `<span class="stat-add">+${f.added ?? 0}</span><span class="stat-del">-${f.removed ?? 0}</span>`
-            : '';
+            : !f.patch
+              ? '<span class="hunk-pill">旧记录无 diff 存档</span>'
+              : '';
           const hunksText = (f.hunks || [])
             .slice(0, 4)
             .map((h) => `L${h.start_line}${h.count > 1 ? `-${h.start_line + h.count - 1}` : ''}`)
@@ -824,7 +844,7 @@ function render(force = false): void {
 }
 
 function bindDeckHandlers(): void {
-  document.getElementById('btn-apply-deck')?.addEventListener('click', () => {
+  const getDeckValues = () => {
     const mode = ((document.getElementById('deck-mode') as HTMLSelectElement | null)?.value || 'auto') as
       | 'auto'
       | 'fallback'
@@ -832,6 +852,30 @@ function bindDeckHandlers(): void {
     const effort = (document.getElementById('deck-effort') as HTMLSelectElement | null)?.value || '';
     const model = (document.getElementById('deck-model') as HTMLSelectElement | null)?.value || '';
     const provider = (document.getElementById('deck-provider') as HTMLSelectElement | null)?.value || '';
+    return { mode, effort, model, provider };
+  };
+
+  for (const id of ['deck-effort', 'deck-model', 'deck-provider']) {
+    document.getElementById(id)?.addEventListener('change', () => {
+      const modeEl = document.getElementById('deck-mode') as HTMLSelectElement | null;
+      const { effort, model, provider } = getDeckValues();
+      if (modeEl && modeEl.value === 'auto' && (effort || model || provider)) {
+        modeEl.value = 'strict';
+      }
+    });
+  }
+
+  document.querySelectorAll<HTMLButtonElement>('.deck-quick-effort').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetEffort = btn.dataset.effort ?? '';
+      const { model, provider } = getDeckValues();
+      const targetMode = targetEffort ? 'strict' : 'auto';
+      void savePolicyDefaults(targetMode, provider, model, targetEffort);
+    });
+  });
+
+  document.getElementById('btn-apply-deck')?.addEventListener('click', () => {
+    const { mode, effort, model, provider } = getDeckValues();
     void savePolicyDefaults(mode, provider, model, effort);
   });
 }

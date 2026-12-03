@@ -248,6 +248,15 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(capabilities["cc_switch_providers"], [])
         self.assertFalse(capabilities["auth_configured"])
         self.assertEqual(capabilities["available_efforts"], ["low", "medium", "high", "xhigh", "max"])
+        self.assertIn("worker_defaults", capabilities)
+
+        plugin_root = Path(__file__).resolve().parents[2]
+        mcp_cfg = json.loads((plugin_root / "mcp_config.json").read_text(encoding="utf-8"))
+        srv = mcp_cfg["mcpServers"]["codex-worker"]
+        self.assertNotIn("${PLUGIN_ROOT}", srv["command"])
+        self.assertEqual(srv["command"], "/bin/sh")
+        self.assertEqual(srv["args"], ["${PLUGIN_ROOT}/scripts/run_server.sh"])
+        self.assertTrue((plugin_root / "scripts/run_server.sh").is_file())
 
     def test_summarize_codex_event_filters_deprecation_noise(self) -> None:
         self.assertIsNone(
