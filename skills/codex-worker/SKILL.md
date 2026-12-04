@@ -56,7 +56,7 @@ Antigravity renders MCP Tool Call arguments as raw JSON. To keep the main chat r
 
 Antigravity enforces a **3-minute (180s) deadline** on single synchronous MCP tool calls:
 - **Use `codex_run` (`timeout_sec <= 150`)** only for short tasks expected to finish well under 2 minutes (`low`/`medium` effort, focused checks). Always pass a concise human-readable `title`.
-- **Use `codex_start` + `codex_monitor` + `codex_status`** for multi-file coding, test-fix loops, or `high`/`xhigh`/`max` tasks:
+- **Use `codex_start` + `codex_monitor` + `codex_wait`** for multi-file coding, test-fix loops, or `high`/`xhigh`/`max` tasks:
   1. Call `codex_start(title=..., ...)` (leave `timeout_sec=0` so deep `max`-effort runs are never cut off prematurely; pass `worktree=True` inside git repos when parallel isolation is needed). Note: keep the concrete task instructions inside `prompt` (concise Markdown) so the user can inspect the exact prompt directly inside **Codex Monitor**.
   2. Immediately call `codex_monitor(job_id=...)` so the **Codex Monitor** side-pane UI opens/updates live (showing the task title, prompt, every command output, per-file line diff stats, Stop button, and Gemini steering input).
   3. Wait cleanly for completion using `codex_wait(job_id, timeout_sec=120)` (which wakes up immediately when Codex finishes; if `status == "running"` after 120s, call `codex_wait` again or inspect `codex_status(job_id)`). Use `codex_cancel(job_id)` to abort early if needed.

@@ -117,6 +117,50 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         self._tmp_jobs.cleanup()
         self._tmp_defaults.cleanup()
 
+    @staticmethod
+    def _write_rollout(sessions: Path, thread_id: str, events: list[dict[str, object]]) -> Path:
+        rollout = sessions / "2026" / "12" / "04" / f"rollout-2026-12-04-{thread_id}.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        rollout.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        return rollout
+
+    @staticmethod
+    def _file_change_event(changes: dict[str, dict[str, str]]) -> dict[str, object]:
+        return {
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {"type": "FileChange", "changes": changes},
+            },
+        }
+
+    @staticmethod
+    def _rollout_changes() -> list[dict[str, object]]:
+        return [
+            CodexWorkerTests._file_change_event(
+                {"new.txt": {"type": "add", "content": "one\ntwo\n"}}
+            ),
+            CodexWorkerTests._file_change_event(
+                {
+                    "edit.txt": {
+                        "type": "update",
+                        "unified_diff": "@@ -1,2 +1,3 @@ first\n-old\n+new1\n+new2",
+                    }
+                }
+            ),
+            CodexWorkerTests._file_change_event(
+                {
+                    "edit.txt": {
+                        "type": "update",
+                        "unified_diff": "@@ -8 +9 @@ second\n-before\n+after",
+                    }
+                }
+            ),
+            CodexWorkerTests._file_change_event(
+                {"gone.txt": {"type": "delete", "content": "old1\nold2\n"}}
+            ),
+        ]
+
     async def test_tools_resources_and_mcp_app_metadata(self) -> None:
         tools = {t.name: t for t in await server.mcp.list_tools()}
         expected = {
@@ -465,6 +509,7 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
                 runner,
                 "_run_git",
                 side_effect=[
+                    (0, str(repo_path)),
                     (0, " M demo.py\n?? new.txt\n?? escape_link.txt"),
                     (0, "3\t1\tdemo.py"),
                     (0, ""),
@@ -475,17 +520,158 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             ):
                 stat, files, diff = await runner._collect_git_details(repo_path)
             self.assertIn("M demo.py", stat or "")
-            self.assertEqual([f["path"] for f in files], ["demo.py", "new.txt", "escape_link.txt"])
+            self.assertEqual([f["path"] for f in files], ["demo.py", "new.txt"])
             self.assertEqual(files[0]["added"], 3)
             self.assertEqual(files[0]["removed"], 1)
             self.assertEqual(files[0]["hunks"][0]["start_line"], 10)
             self.assertIn("+new1", files[0]["patch"])
             self.assertEqual(files[1]["added"], 2)
             self.assertIn("+hello", files[1]["patch"])
-            self.assertEqual(files[2]["added"], 0)
-            self.assertEqual(files[2]["patch"], "(symlink outside workspace)")
-            self.assertNotIn("TOP_SECRET_OUTSIDE_CWD", files[2]["patch"])
+            self.assertNotIn("escape_link.txt", [item["path"] for item in files])
+            self.assertNotIn("TOP_SECRET_OUTSIDE_CWD", json.dumps(files))
             self.assertIn("1 file changed", diff)
+
+    async def test_rollout_enrichment_during_execution_in_non_git_workspace(self) -> None:
+        thread_id = "thread_12345678"
+        with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryDirectory() as codex_home:
+            cwd = Path(workspace)
+            sessions = Path(codex_home) / "sessions"
+            rollout = self._write_rollout(sessions, thread_id, self._rollout_changes())
+            fake_proc = _FakeProcess(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": thread_id}).encode() + b"\n",
+                    b'{"type":"item.completed","item":{"type":"agent_message","text":"DONE"}}\n',
+                ]
+            )
+            fake_tmp = mock.MagicMock()
+            fake_tmp.cleanup.side_effect = rollout.unlink
+            with (
+                mock.patch.object(runner, "CODEX_BIN", "/bin/sh"),
+                mock.patch("asyncio.create_subprocess_exec", return_value=fake_proc),
+                mock.patch.object(runner, "_collect_git_details", return_value=(None, [], "")),
+            ):
+                result = await runner.execute_codex_job(
+                    tool="codex_run",
+                    args=["exec", "--json"],
+                    cwd=cwd,
+                    stdin_text=None,
+                    timeout_sec=30,
+                    include_git_status=True,
+                    model=None,
+                    reasoning_effort=None,
+                    provider_name=None,
+                    env={"CODEX_HOME": codex_home},
+                    tmp_dir=fake_tmp,
+                )
+
+            files = {item["path"]: item for item in result["changed_files"]}
+            self.assertEqual(set(files), {"new.txt", "edit.txt", "gone.txt"})
+            self.assertEqual((files["new.txt"]["added"], files["new.txt"]["removed"]), (2, 0))
+            self.assertIn("+one", files["new.txt"]["patch"])
+            self.assertEqual((files["edit.txt"]["added"], files["edit.txt"]["removed"]), (3, 2))
+            self.assertEqual(len(files["edit.txt"]["hunks"]), 2)
+            self.assertIn("second", files["edit.txt"]["patch"])
+            self.assertEqual((files["gone.txt"]["added"], files["gone.txt"]["removed"]), (0, 2))
+            self.assertIn("-old2", files["gone.txt"]["patch"])
+            self.assertTrue(all(len(item["patch"]) <= runner.MAX_FILE_PATCH_CHARS for item in files.values()))
+            fake_tmp.cleanup.assert_called_once()
+
+    async def test_monitor_snapshot_retroactively_enriches_legacy_job(self) -> None:
+        thread_id = "thread_legacy123"
+        with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryDirectory() as sessions_dir:
+            cwd = Path(workspace)
+            sessions = Path(sessions_dir)
+            self._write_rollout(sessions, thread_id, self._rollout_changes())
+            job = runner._new_job_record("codex_run", cwd, None, None, None)
+            job["thread_id"] = thread_id
+            job["status"] = "completed"
+            job["changed_files"] = [{"status": "M", "path": "edit.txt"}]
+            runner._persist_job(job)
+            with mock.patch.object(runner, "CODEX_SESSIONS_DIR", sessions):
+                snapshot = runner.get_monitor_snapshot(job["job_id"])
+
+            selected = snapshot["selected_job"]
+            files = {item["path"]: item for item in selected["changed_files"]}
+            self.assertEqual(set(files), {"new.txt", "edit.txt", "gone.txt"})
+            self.assertEqual(files["edit.txt"]["added"], 3)
+            self.assertIn("patch", files["edit.txt"])
+            self.assertNotIn("patch", runner._JOBS[job["job_id"]]["changed_files"][0])
+            status = runner.get_job_status(job["job_id"])
+            self.assertTrue(all("patch" not in item for item in status["changed_files"]))
+
+    async def test_rollout_enrichment_rejects_invalid_thread_and_external_symlinks(self) -> None:
+        thread_id = "thread_safe123"
+        with (
+            tempfile.TemporaryDirectory() as workspace,
+            tempfile.TemporaryDirectory() as sessions_dir,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            cwd = Path(workspace)
+            sessions = Path(sessions_dir)
+            outside_file = Path(outside) / f"rollout-{thread_id}.jsonl"
+            outside_file.write_text(
+                json.dumps(self._file_change_event({"secret.txt": {"type": "add", "content": "secret"}})),
+                encoding="utf-8",
+            )
+            symlink = sessions / "rollout-2026-12-04-thread_safe123.jsonl"
+            symlink.parent.mkdir(parents=True, exist_ok=True)
+            symlink.symlink_to(outside_file)
+            self.assertEqual(runner._collect_rollout_file_diffs(thread_id, sessions, cwd), [])
+
+            symlink.unlink()
+            link = cwd / "outside.txt"
+            link.symlink_to(Path(outside) / "outside.txt")
+            valid_rollout = self._write_rollout(
+                sessions,
+                thread_id,
+                [self._file_change_event({"outside.txt": {"type": "add", "content": "private"}})],
+            )
+            job = {"thread_id": "../invalid", "cwd": str(cwd), "changed_files": []}
+            runner._enrich_changed_files_from_rollout(job, sessions)
+            self.assertEqual(job["changed_files"], [])
+            self.assertEqual(runner._collect_rollout_file_diffs(thread_id, sessions, cwd), [])
+            self.assertTrue(valid_rollout.is_file())
+
+    async def test_git_details_from_subdirectory_use_parent_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir) / "repo"
+            cwd = root / "sub"
+            cwd.mkdir(parents=True)
+
+            calls: list[tuple[str, ...]] = []
+
+            async def fake_run_git(_cwd: Path, *args: str) -> tuple[int, str]:
+                calls.append(args)
+                if args == ("rev-parse", "--show-toplevel"):
+                    return 0, str(root)
+                if args[:2] == ("status", "--short"):
+                    return 0, " M edited.txt\n M ../outside.txt"
+                if "--numstat" in args and "--cached" not in args:
+                    return 0, "2\t1\tsub/edited.txt"
+                if "--numstat" in args:
+                    return 0, ""
+                if "--stat" in args:
+                    return 0, " 1 file changed"
+                if "--no-color" in args and "--cached" not in args:
+                    return 0, (
+                        "diff --git a/sub/edited.txt b/sub/edited.txt\n"
+                        "@@ -1 +1,2 @@ change\n-old\n+new\n+extra"
+                    )
+                return 0, ""
+
+            with mock.patch.object(runner, "_run_git", side_effect=fake_run_git):
+                status, files, diff = await runner._collect_git_details(cwd)
+                short_status = await runner.git_status_short(cwd)
+
+            self.assertIn("M edited.txt", status or "")
+            self.assertEqual([item["path"] for item in files], ["edited.txt"])
+            self.assertEqual((files[0]["added"], files[0]["removed"]), (2, 1))
+            self.assertIn("+extra", files[0]["patch"])
+            self.assertIn("1 file changed", diff)
+            self.assertIn("edited.txt", short_status or "")
+            self.assertNotIn("outside.txt", short_status or "")
+            scoped_calls = [args for args in calls if args[0] != "rev-parse"]
+            self.assertTrue(all(args[-2:] == ("--", ".") for args in scoped_calls))
 
     async def test_wait_for_job_wakes_on_completion(self) -> None:
         lines = [

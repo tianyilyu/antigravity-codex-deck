@@ -34,6 +34,10 @@ def resolve_codex_bin() -> str:
 
 
 CODEX_BIN = resolve_codex_bin()
+CODEX_SESSIONS_DIR = Path(
+    os.environ.get("CODEX_SESSIONS_DIR")
+    or str((Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()) / "sessions")
+).expanduser()
 JOBS_DIR = Path(
     os.environ.get("CODEX_WORKER_JOBS_DIR")
     or str(Path.home() / ".codex" / "worker_jobs")
@@ -43,6 +47,7 @@ DEFAULTS_FILE = Path(
     or str(Path.home() / ".codex" / "worker_defaults.json")
 ).expanduser()
 _JOB_ID_RE = re.compile(r"^[0-9a-f]{12,32}$")
+_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 STREAM_LINE_LIMIT = 4 * 1024 * 1024
 MAX_RECENT_EVENTS = 30
 MAX_FULL_EVENTS = 120
@@ -289,13 +294,53 @@ async def _run_git(cwd: Path, *git_args: str) -> tuple[int, str]:
     return proc.returncode or 0, stdout.decode("utf-8", errors="replace").rstrip("\r\n")
 
 
-async def git_status_short(cwd: Path) -> str | None:
-    if not (cwd / ".git").exists():
+def _normalize_git_path(raw_path: str, git_root: Path, cwd_root: Path) -> str | None:
+    raw = Path(raw_path)
+    prefix = cwd_root.relative_to(git_root)
+    if raw.is_absolute():
+        candidate = raw
+    elif prefix.parts and raw.parts[: len(prefix.parts)] == prefix.parts:
+        candidate = git_root / raw
+    else:
+        candidate = cwd_root / raw
+    try:
+        candidate.resolve().relative_to(cwd_root)
+        return Path(os.path.abspath(candidate)).relative_to(cwd_root).as_posix()
+    except (OSError, ValueError):
         return None
-    rc, out = await _run_git(cwd, "status", "--short")
+
+
+async def git_status_short(cwd: Path) -> str | None:
+    rc, git_root_raw = await _run_git(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0 or not git_root_raw:
+        return None
+    git_root = Path(git_root_raw).resolve()
+    cwd_root = cwd.resolve()
+    if not cwd_root.is_relative_to(git_root):
+        return None
+    scope = ("--", ".") if cwd_root != git_root else ()
+    rc, out = await _run_git(cwd, "status", "--short", *scope)
     if rc != 0:
         return None
-    return out.strip() or "(clean)"
+    lines: list[str] = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip()
+        if " -> " in path:
+            source, target = path.split(" -> ", 1)
+            normalized_source = _normalize_git_path(source, git_root, cwd_root)
+            normalized_target = _normalize_git_path(target, git_root, cwd_root)
+            if normalized_source is None or normalized_target is None:
+                continue
+            path = f"{normalized_source} -> {normalized_target}"
+        else:
+            normalized = _normalize_git_path(path, git_root, cwd_root)
+            if normalized is None:
+                continue
+            path = normalized
+        lines.append(f"{line[:3]}{path}")
+    return "\n".join(lines).strip() or "(clean)"
 
 
 def _parse_numstat(raw: str) -> dict[str, tuple[int, int]]:
@@ -369,26 +414,258 @@ def _untracked_file_preview(
     return len(lines), patch[:MAX_FILE_PATCH_CHARS]
 
 
-async def _collect_git_details(cwd: Path) -> tuple[str | None, list[dict[str, Any]], str]:
-    if not (cwd / ".git").exists():
-        return None, [], ""
+def _workspace_file_path(raw_path: Any, cwd_root: Path) -> tuple[Path, str] | None:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    path = Path(raw_path.strip())
+    candidate = path if path.is_absolute() else cwd_root / path
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(cwd_root)
+        absolute = Path(os.path.abspath(candidate))
+        rel = absolute.relative_to(cwd_root)
+    except (OSError, ValueError):
+        return None
+    return absolute, rel.as_posix()
+
+
+def _limited_patch(existing: str, addition: str) -> str:
+    joined = f"{existing}\n\n{addition}" if existing and addition else existing or addition
+    if len(joined) <= MAX_FILE_PATCH_CHARS:
+        return joined
+    marker = "\n... (patch truncated)"
+    return joined[: MAX_FILE_PATCH_CHARS - len(marker)] + marker
+
+
+def _change_entries(changes: Any):
+    if isinstance(changes, dict):
+        yield from changes.items()
+    elif isinstance(changes, list):
+        for change in changes:
+            if isinstance(change, dict):
+                yield change.get("path") or change.get("raw_path"), change
+
+
+def _collect_rollout_file_diffs(
+    thread_id: str, sessions_dir: Path, cwd: Path
+) -> list[dict[str, Any]]:
+    if not isinstance(thread_id, str) or not _THREAD_ID_RE.fullmatch(thread_id):
+        return []
+
+    sessions_root = sessions_dir.resolve()
     cwd_root = cwd.resolve()
-    rc, status_out = await _run_git(cwd, "status", "--short")
+    try:
+        rollout_paths = [
+            path
+            for path in sessions_root.rglob(f"*{thread_id}.jsonl")
+            if path.name.endswith(f"{thread_id}.jsonl") and not path.is_symlink()
+        ]
+    except OSError:
+        return []
+
+    rollout_paths = [
+        path
+        for path in rollout_paths
+        if path.resolve().is_relative_to(sessions_root) and path.is_file()
+    ]
+    rollout_paths.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    collected: dict[str, dict[str, Any]] = {}
+
+    def record_for(raw_path: Any, move_path: Any, kind: str) -> dict[str, Any] | None:
+        source = _workspace_file_path(raw_path, cwd_root)
+        target = (
+            _workspace_file_path(move_path, cwd_root)
+            if isinstance(move_path, str) and move_path.strip()
+            else source
+        )
+        if source is None or target is None:
+            return None
+        abs_path, rel_path = target
+        result = collected.setdefault(
+            rel_path,
+            {
+                "path": rel_path,
+                "source_path": source[1],
+                "abs_path": str(abs_path),
+                "status": {"add": "A", "delete": "D", "update": "M"}[kind],
+                "added": 0,
+                "removed": 0,
+                "hunks": [],
+                "patch": "",
+            },
+        )
+        result["status"] = {"add": "A", "delete": "D", "update": "M"}[kind]
+        return result
+
+    for rollout_path in rollout_paths:
+        try:
+            with rollout_path.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+                        continue
+                    payload = obj.get("payload")
+                    if not isinstance(payload, dict) or payload.get("type") != "item_completed":
+                        continue
+                    item = payload.get("item")
+                    if not isinstance(item, dict) or item.get("type") != "FileChange":
+                        continue
+                    for raw_path, change in _change_entries(item.get("changes")):
+                        if not isinstance(change, dict):
+                            continue
+                        kind = change.get("type")
+                        if kind not in ("update", "add", "delete"):
+                            continue
+                        unified_diff = change.get("unified_diff")
+                        if kind == "update" and not isinstance(unified_diff, str):
+                            continue
+                        target = record_for(raw_path, change.get("move_path"), kind)
+                        if target is None:
+                            continue
+
+                        if kind == "update":
+                            diff_lines = unified_diff.splitlines()
+                            target["added"] += sum(
+                                line.startswith("+") and not line.startswith("+++")
+                                for line in diff_lines
+                            )
+                            target["removed"] += sum(
+                                line.startswith("-") and not line.startswith("---")
+                                for line in diff_lines
+                            )
+                            for diff_line in diff_lines:
+                                match = _HUNK_RE.match(diff_line)
+                                if match:
+                                    target["hunks"].append(
+                                        {
+                                            "start_line": int(match.group(1)),
+                                            "count": int(match.group(2)) if match.group(2) is not None else 1,
+                                            "header": match.group(3).strip(),
+                                        }
+                                    )
+                            target["patch"] = _limited_patch(target["patch"], unified_diff.strip())
+                            continue
+
+                        content = change.get("content")
+                        if not isinstance(content, str):
+                            content = ""
+                        lines = content.splitlines()
+                        binary = "\x00" in content[:4096]
+                        if kind == "add":
+                            target["added"] += len(lines)
+                            target["hunks"].append(
+                                {"start_line": 1, "count": len(lines), "header": "new file"}
+                            )
+                            synthetic = f"@@ -0,0 +1,{len(lines)} @@"
+                            if binary:
+                                synthetic += "\n(binary file)"
+                            else:
+                                synthetic += "\n" + "\n".join(f"+{line}" for line in lines[:120])
+                        else:
+                            target["removed"] += len(lines)
+                            target["hunks"].append(
+                                {"start_line": 1, "count": 0, "header": "deleted file"}
+                            )
+                            synthetic = f"@@ -1,{len(lines)} +0,0 @@"
+                            if binary:
+                                synthetic += "\n(binary file)"
+                            else:
+                                synthetic += "\n" + "\n".join(f"-{line}" for line in lines[:120])
+                        target["patch"] = _limited_patch(target["patch"], synthetic)
+        except OSError:
+            continue
+
+    return list(collected.values())
+
+
+def _enrich_changed_files_from_rollout(
+    job: dict[str, Any], sessions_dir: Path | None = None
+) -> None:
+    thread_id = job.get("thread_id")
+    if not thread_id:
+        return
+    cwd = Path(job.get("cwd") or ".").resolve()
+    rollout_files = _collect_rollout_file_diffs(thread_id, sessions_dir or CODEX_SESSIONS_DIR, cwd)
+    changed_files = job.setdefault("changed_files", [])
+    if not isinstance(changed_files, list):
+        changed_files = []
+        job["changed_files"] = changed_files
+
+    existing_by_path: dict[str, dict[str, Any]] = {}
+    for changed in changed_files:
+        if not isinstance(changed, dict):
+            continue
+        normalized = _workspace_file_path(changed.get("path"), cwd)
+        if normalized is not None:
+            existing_by_path[normalized[1]] = changed
+
+    for file_diff in rollout_files:
+        changed = existing_by_path.get(file_diff["path"]) or existing_by_path.get(file_diff["source_path"])
+        if changed is None:
+            changed = {"status": file_diff["status"], "path": file_diff["path"]}
+            changed_files.append(changed)
+        if (
+            isinstance(changed.get("patch"), str)
+            and changed["patch"]
+            and isinstance(changed.get("added"), int)
+            and isinstance(changed.get("removed"), int)
+        ):
+            continue
+        changed["path"] = file_diff["path"]
+        changed["abs_path"] = file_diff["abs_path"]
+        changed.setdefault("status", file_diff["status"])
+        changed["added"] = file_diff["added"]
+        changed["removed"] = file_diff["removed"]
+        changed["hunks"] = file_diff["hunks"]
+        if not changed.get("patch"):
+            changed["patch"] = file_diff["patch"]
+
+
+async def _collect_git_details(cwd: Path) -> tuple[str | None, list[dict[str, Any]], str]:
+    rc, git_root_raw = await _run_git(cwd, "rev-parse", "--show-toplevel")
+    if rc != 0 or not git_root_raw:
+        return None, [], ""
+    git_root = Path(git_root_raw).resolve()
+    cwd_root = cwd.resolve()
+    if not cwd_root.is_relative_to(git_root):
+        return None, [], ""
+    scope = ("--", ".") if cwd_root != git_root else ()
+
+    rc, status_out = await _run_git(cwd, "status", "--short", *scope)
     if rc != 0:
         return None, [], ""
 
-    _, numstat_work = await _run_git(cwd, "diff", "--numstat")
-    _, numstat_staged = await _run_git(cwd, "diff", "--cached", "--numstat")
-    stats = _parse_numstat(numstat_work)
-    for k, (a, d) in _parse_numstat(numstat_staged).items():
+    _, numstat_work = await _run_git(cwd, "diff", "--numstat", *scope)
+    _, numstat_staged = await _run_git(cwd, "diff", "--cached", "--numstat", *scope)
+    stats: dict[str, tuple[int, int]] = {}
+    for raw_path, (a, d) in _parse_numstat(numstat_work).items():
+        k = _normalize_git_path(raw_path, git_root, cwd_root)
+        if k is None:
+            continue
+        stats[k] = (stats.get(k, (0, 0))[0] + a, stats.get(k, (0, 0))[1] + d)
+    for raw_path, (a, d) in _parse_numstat(numstat_staged).items():
+        k = _normalize_git_path(raw_path, git_root, cwd_root)
+        if k is None:
+            continue
         ca, cd = stats.get(k, (0, 0))
         stats[k] = (ca + a, cd + d)
 
-    _, diff_stat = await _run_git(cwd, "diff", "--stat")
-    _, diff_work = await _run_git(cwd, "diff", "--no-color")
-    _, diff_staged = await _run_git(cwd, "diff", "--cached", "--no-color")
+    _, diff_stat = await _run_git(cwd, "diff", "--stat", *scope)
+    _, diff_work = await _run_git(cwd, "diff", "--no-color", *scope)
+    _, diff_staged = await _run_git(cwd, "diff", "--cached", "--no-color", *scope)
     combined_raw_diff = "\n".join(p for p in (diff_work, diff_staged) if p)
-    file_patches, file_hunks = _split_diff_by_file(combined_raw_diff)
+    raw_file_patches, raw_file_hunks = _split_diff_by_file(combined_raw_diff)
+    file_patches = {
+        rel: patch for raw, patch in raw_file_patches.items()
+        if (rel := _normalize_git_path(raw, git_root, cwd_root)) is not None
+    }
+    file_hunks = {
+        rel: hunks for raw, hunks in raw_file_hunks.items()
+        if (rel := _normalize_git_path(raw, git_root, cwd_root)) is not None
+    }
 
     changed: list[dict[str, Any]] = []
     for line in status_out.splitlines():
@@ -398,12 +675,15 @@ async def _collect_git_details(cwd: Path) -> tuple[str | None, list[dict[str, An
         rel = line[3:].strip()
         if " -> " in rel:
             rel = rel.split(" -> ", 1)[1].strip()
-        candidate = cwd / rel
+        normalized = _normalize_git_path(rel, git_root, cwd_root)
+        if normalized is None:
+            continue
+        candidate = cwd_root / normalized
         resolved = candidate.resolve()
         in_workspace = resolved.is_relative_to(cwd_root)
-        added, removed = stats.get(rel, (0, 0))
-        hunk_list = file_hunks.get(rel, [])
-        patch = file_patches.get(rel, "")
+        added, removed = stats.get(normalized, (0, 0))
+        hunk_list = file_hunks.get(normalized, [])
+        patch = file_patches.get(normalized, "")
         if code == "??":
             if candidate.is_symlink() or not in_workspace:
                 patch = "(symlink)" if in_workspace else "(symlink outside workspace)"
@@ -414,7 +694,7 @@ async def _collect_git_details(cwd: Path) -> tuple[str | None, list[dict[str, An
         changed.append(
             {
                 "status": code,
-                "path": rel,
+                "path": normalized,
                 "abs_path": str(resolved if in_workspace else candidate),
                 "added": added,
                 "removed": removed,
@@ -435,9 +715,10 @@ def _merge_file_change(job: dict[str, Any], cwd: Path, changes: list[Any]) -> No
         if isinstance(ch, dict):
             raw_path = str(ch.get("path") or "").strip()
             kind = str(ch.get("kind") or "M")
+            status = {"add": "A", "update": "M", "delete": "D"}.get(kind.lower(), kind[:2].upper())
         else:
             raw_path = str(ch).strip()
-            kind = "M"
+            status = "M"
         if not raw_path:
             continue
         p = Path(raw_path)
@@ -446,7 +727,7 @@ def _merge_file_change(job: dict[str, Any], cwd: Path, changes: list[Any]) -> No
             rel = str(abs_p.relative_to(cwd.resolve()))
         except ValueError:
             rel = raw_path
-        existing[rel] = {"status": kind[:2].upper(), "path": rel, "abs_path": str(abs_p)}
+        existing[rel] = {"status": status, "path": rel, "abs_path": str(abs_p)}
     job["changed_files"] = list(existing.values())
 
 
@@ -647,6 +928,13 @@ async def execute_codex_job(
                 job["changed_files"] = git_files
             if git_diff:
                 job["diff_preview"] = git_diff
+
+        sessions_dir = (
+            Path(env["CODEX_HOME"]).expanduser() / "sessions"
+            if env and env.get("CODEX_HOME")
+            else CODEX_SESSIONS_DIR
+        )
+        _enrich_changed_files_from_rollout(job, sessions_dir=sessions_dir)
 
         if not job["summary"] and job["status"] == "completed" and raw_lines:
             job["raw_tail"] = "\n".join(raw_lines)[-1500:]
@@ -886,6 +1174,13 @@ def get_monitor_snapshot(job_id: str | None = None, limit: int = 15) -> dict[str
         running = next((j["job_id"] for j in jobs if j.get("status") == "running"), None)
         selected_id = running or jobs[0].get("job_id")
     selected = _load_job_record(selected_id) if selected_id else None
+    if selected is not None:
+        selected = dict(selected)
+        selected["changed_files"] = [
+            dict(changed) if isinstance(changed, dict) else changed
+            for changed in selected.get("changed_files") or []
+        ]
+        _enrich_changed_files_from_rollout(selected)
     return {
         "jobs": jobs,
         "selected_job_id": selected_id,
