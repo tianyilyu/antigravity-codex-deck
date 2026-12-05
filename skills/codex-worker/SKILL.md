@@ -52,17 +52,24 @@ Antigravity renders MCP Tool Call arguments as raw JSON. To keep the main chat r
 1. **Present the plan in clean Markdown first** in your normal assistant message (or write a concise spec file in the workspace/scratch directory when the spec is long).
 2. **Keep the MCP `prompt` argument concise**: pass clear scope, target files (or spec file path), and exact verification command(s) instead of dumping a multi-thousand-character escaped essay into the tool call argument.
 
-## 4. Sync (`codex_run`) vs. Background Async (`codex_start`) + Live `Codex Monitor`
+## 4. Adaptive Orchestration: Non-Blocking Multi-Agent Fleet + Live `Codex Monitor`
 
-Antigravity enforces a **3-minute (180s) deadline** on single synchronous MCP tool calls:
-- **Use `codex_run` (`timeout_sec <= 150`)** only for short tasks expected to finish well under 2 minutes (`low`/`medium` effort, focused checks). Always pass a concise human-readable `title`.
-- **Use `codex_start` + `codex_monitor` + `codex_wait`** for multi-file coding, test-fix loops, or `high`/`xhigh`/`max` tasks:
-  1. Call `codex_start(title=..., ...)` (leave `timeout_sec=0` so deep `max`-effort runs are never cut off prematurely; pass `worktree=True` inside git repos when parallel isolation is needed). Note: keep the concrete task instructions inside `prompt` (concise Markdown) so the user can inspect the exact prompt directly inside **Codex Monitor**.
-  2. Immediately call `codex_monitor(job_id=...)` so the **Codex Monitor** side-pane UI opens/updates live (showing the task title, prompt, every command output, per-file line diff stats, Stop button, and Gemini steering input).
-  3. Wait cleanly for completion using `codex_wait(job_id, timeout_sec=120)` (which wakes up immediately when Codex finishes; if `status == "running"` after 120s, call `codex_wait` again or inspect `codex_status(job_id)`). Use `codex_cancel(job_id)` to abort early if needed.
+Choose coordination shape dynamically by **task structure** (NOT tied to a fixed model or effort tier like `max`):
+
+- **Fast Single Check (`codex_run` / `codex_review`, expected `< 60s`)**:
+  Pass a concise `title` directly. Antigravity enforces a 180s MCP call deadline (`timeout_sec <= 150`).
+- **Standard / Deep / Unpredictable Tasks (Default Async Supervision — Non-Blocking Chat)**:
+  Keep the main Gemini conversation responsive at all times instead of freezing inside long `codex_wait` chains:
+  1. **Parallelize when natural**: If the task decomposes into independent slices or roles (e.g., module A + module B + tests + read-only reviewer), spawn lightweight Antigravity subagents (`invoke_subagent(TypeName="self", Model="flash", ...)` or `define_subagent`) sharing a common `batch_id` and distinct `role`. Use `run_workflow` for scripted N-way fan-out (`parallel` / `pipeline`).
+  2. **Even for a single indivisible task**: Prefer wrapping long execution inside a lightweight `flash` Supervisor subagent (`codex_start` + `codex_monitor` + internal `codex_wait` loop) so you keep main chat free to accept user interruptions and receive **Reactive Wakeup** (`send_message`) on milestones, deviations, or completion.
+  3. **Self-Correction & Mid-Flight Steering**: Keep `timeout_sec=0` on `codex_start` and `codex_reply_start` (`<= 150s` limits do not apply to async starts). Supervisors inspect `recent_events`/`errors`, auto-correct minor test failures once via `codex_reply_start` or escalate major drift via `send_message`; users or Gemini can also redirect a live thread anytime with `codex_steer` or **Codex Monitor**.
+  4. **Concurrent Multi-Job Waiting**: When orchestrating multiple `codex_start` jobs directly from one script or coordinator, use `codex_wait_any(job_ids=[...], wait_mode="any"|"all")` instead of sequentially blocking on one `job_id`.
+- **Conflict Guardrail (Mandatory for Concurrent Writes)**:
+  - Inside a Git repository, concurrent write workers **must** pass `worktree=True` (or own strictly disjoint directories); read-only auditors pass `sandbox="read-only"`.
+  - Inside a non-Git workspace, **never** run two `workspace-write` workers on overlapping files; partition into strictly disjoint subdirectories or keep parallel helpers `read-only`.
 
 ## 5. Multi-Turn Follow-Ups, Review & Final Gate
 
-- Capture `thread_id` from `codex_run` or completed `codex_status` and reuse it via `codex_reply`.
+- Capture `thread_id` from `codex_run`, completed `codex_status`, or `codex_wait`; use **`codex_reply_start`** for deep async follow-ups (`timeout_sec=0`), **`codex_reply`** for quick `< 120s` replies, or **`codex_steer`** to redirect a live job without losing thread context.
 - Run `codex_review(cwd=..., uncommitted=True)` for an independent read-only second opinion after major edits.
-- Never blindly trust a subagent summary: verify `changed_files` / `git_status` and report outcomes in clean, direct Chinese without GPT's contrastive filler ("不是……而是……").
+- Never blindly trust a subagent summary: verify `changed_files` / `git_status` / tests (and review/merge `worktree` changes cleanly) before reporting outcomes in direct prose without GPT contrastive filler ("不是……而是……").

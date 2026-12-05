@@ -28,6 +28,24 @@ interface FullEvent {
   detail: string;
 }
 
+interface SubAgentStep {
+  ts?: number;
+  kind?: string;
+  detail?: string;
+}
+
+interface SubAgentInfo {
+  thread_id: string;
+  task_name?: string | null;
+  kind?: string | null;
+  status?: string;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  step_count?: number;
+  summary?: string;
+  recent_steps?: SubAgentStep[];
+}
+
 interface JobSummary {
   job_id: string;
   title?: string;
@@ -39,6 +57,13 @@ interface JobSummary {
   elapsed_sec?: number;
   event_count?: number;
   changed_files_count?: number;
+  batch_id?: string | null;
+  role?: string | null;
+  parent_job_id?: string | null;
+  worktree?: boolean;
+  latest_step?: string;
+  total_added?: number | null;
+  total_removed?: number | null;
 }
 
 interface JobDetail extends JobSummary {
@@ -48,6 +73,7 @@ interface JobDetail extends JobSummary {
   directive_note?: string;
   full_events?: FullEvent[];
   changed_files?: ChangedFile[];
+  subagents?: SubAgentInfo[];
   diff_preview?: string;
   summary?: string;
   errors?: string[];
@@ -97,9 +123,11 @@ let steerDraft = '';
 let statusNotice = '';
 let filterMode: FilterMode = 'all';
 let autoFollow = true;
+let showFleetAll = false;
 let lastRenderSignature = '';
 const expandedSteps = new Set<string>();
 const expandedDiffs = new Set<string>();
+const expandedSubagents = new Set<string>();
 
 function esc(value: unknown): string {
   return String(value ?? '')
@@ -238,11 +266,16 @@ function humanizeStep(ev: FullEvent): { badge: string; title: string; isMarkdown
 
 function buildRenderSignature(snap: MonitorSnapshot): string {
   const job = snap.selected_job;
-  const jobsKey = (snap.jobs || []).map((j) => `${j.job_id}:${j.status}:${j.event_count}`).join('|');
+  const jobsKey = (snap.jobs || [])
+    .map((j) => `${j.job_id}:${j.status}:${j.event_count}:${j.latest_step || ''}`)
+    .join('|');
   const defKey = JSON.stringify(snap.defaults || {});
-  if (!job) return `empty|${jobsKey}|${defKey}|${statusNotice}`;
+  if (!job) return `empty|${jobsKey}|${defKey}|${showFleetAll}|${statusNotice}`;
   const evs = job.full_events || [];
   const lastStep = evs.length ? evs[evs.length - 1].step : 0;
+  const saKey = (job.subagents || [])
+    .map((s) => `${s.thread_id}:${s.status || ''}:${s.step_count ?? 0}`)
+    .join(',');
   return [
     jobsKey,
     defKey,
@@ -251,9 +284,11 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
     lastStep,
     evs.length,
     (job.changed_files || []).length,
+    saKey,
     (job.summary || '').length,
     (job.diff_preview || '').length,
     filterMode,
+    showFleetAll,
     statusNotice,
   ].join('#');
 }
@@ -378,6 +413,32 @@ async function cancelCurrentJob(jobId: string): Promise<void> {
   }
 }
 
+async function steerCurrentJob(jobId: string, prompt: string): Promise<void> {
+  if (inFlight) return;
+  inFlight = true;
+  statusNotice = '正在向 Codex 线程注入纠偏指令...';
+  render(true);
+  try {
+    const res = await app.callServerTool({
+      name: 'codex_app_steer',
+      arguments: { job_id: jobId, prompt },
+    });
+    if (res.structuredContent) {
+      snapshot = res.structuredContent as MonitorSnapshot;
+      steerDraft = '';
+      autoFollow = true;
+      const newId = snapshot.selected_job_id || '';
+      statusNotice = newId ? `已切换并续跑线程 -> job ${newId}` : '已发送 Codex 线程纠偏';
+    }
+  } catch (err) {
+    statusNotice = `纠偏失败: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    inFlight = false;
+    render(true);
+    syncPolling();
+  }
+}
+
 async function openWorkspaceFile(absPath: string): Promise<void> {
   const uri = pathToFileUri(absPath);
   try {
@@ -415,6 +476,97 @@ async function notifyGemini(text: string): Promise<void> {
     statusNotice = `发送失败: ${err instanceof Error ? err.message : String(err)}`;
   }
   render(true);
+}
+
+function renderFleetStrip(jobs: JobSummary[], selectedJobId: string | null | undefined, selectedBatchId?: string | null): string {
+  const runningJobs = jobs.filter((j) => j.status === 'running');
+  const batchJobs = selectedBatchId ? jobs.filter((j) => j.batch_id === selectedBatchId) : [];
+  const fleetJobs = showFleetAll
+    ? jobs.slice(0, 8)
+    : runningJobs.length >= 2 || batchJobs.length >= 2
+      ? Array.from(new Map([...runningJobs, ...batchJobs].map((j) => [j.job_id, j])).values()).slice(0, 8)
+      : [];
+
+  if (!fleetJobs.length) return '';
+
+  const cards = fleetJobs
+    .map((j) => {
+      const isSelected = j.job_id === selectedJobId;
+      const roleLabel = j.role ? `[${j.role}] ` : '';
+      const diffBadge =
+        typeof j.total_added === 'number' || typeof j.total_removed === 'number'
+          ? `<span class="stat-add">+${j.total_added ?? 0}</span><span class="stat-del">-${j.total_removed ?? 0}</span>`
+          : '';
+      const stepText = j.latest_step ? esc(cleanShellCmd(j.latest_step)) : j.status === 'running' ? '执行中...' : '已完成';
+      return `
+        <div class="fleet-card ${isSelected ? 'active' : ''}">
+          <div class="fleet-head">
+            <span class="fleet-title" title="${esc(j.title || j.job_id)}">${esc(roleLabel + (j.title || j.job_id.slice(0, 8)))}</span>
+            <span class="badge badge-${esc(j.status)}">${esc(j.status)}</span>
+          </div>
+          <div class="fleet-meta">
+            <span>${esc(j.model || 'active')} · ${esc(j.reasoning_effort || 'default')}</span>
+            <span>${esc(j.elapsed_sec ?? 0)}s</span>
+            ${j.worktree ? '<span class="step-kind">worktree</span>' : ''}
+            ${diffBadge}
+          </div>
+          <div class="fleet-step" title="${stepText}">${stepText}</div>
+          <div class="controls">
+            <button type="button" class="btn btn-fleet-focus ${isSelected ? 'btn-active' : ''}" data-job-id="${esc(j.job_id)}">${isSelected ? '当前查看' : '聚焦'}</button>
+            ${j.status === 'running' ? `<button type="button" class="btn btn-danger btn-fleet-stop" data-job-id="${esc(j.job_id)}">Stop</button>` : ''}
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span class="card-title-main">Fleet 并发协作总览（${runningJobs.length} 运行中 / ${jobs.length} 最近任务）</span>
+        ${selectedBatchId ? `<span class="cwd-pill">batch: ${esc(selectedBatchId)}</span>` : ''}
+      </div>
+      <div class="fleet-grid">${cards}</div>
+    </div>
+  `;
+}
+
+function renderSubagentsCard(job: JobDetail): string {
+  const subs = job.subagents || [];
+  if (!subs.length) return '';
+  const itemsHtml = subs
+    .map((sa) => {
+      const key = `${job.job_id}:${sa.thread_id}`;
+      const isOpen = expandedSubagents.has(key) ? 'open' : '';
+      const label = sa.task_name || sa.thread_id.slice(0, 8);
+      const stepsHtml = (sa.recent_steps || [])
+        .map((st) => `<div class="subagent-step-row"><strong>[${esc(st.kind || 'step')}]</strong> ${esc(cleanShellCmd(st.detail || ''))}</div>`)
+        .join('');
+      return `
+        <details class="step subagent-step" data-subagent-key="${esc(key)}" ${isOpen}>
+          <summary>
+            <span class="step-head">
+              <span class="step-kind">${esc(label)}</span>
+              <span class="badge badge-${esc(sa.status || 'completed')}">${esc(sa.status || 'completed')}</span>
+              <span class="step-title">${esc(sa.model || 'active')} · ${esc(sa.reasoning_effort || 'default')}</span>
+            </span>
+            <span class="step-time">${esc(sa.step_count ?? 0)} 步</span>
+          </summary>
+          ${sa.summary ? `<div class="md-box" style="margin-top:6px;">${renderMarkdown(sa.summary)}</div>` : ''}
+          ${stepsHtml ? `<div class="subagent-steps">${stepsHtml}</div>` : ''}
+        </details>
+      `;
+    })
+    .join('');
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span class="card-title-main">Codex 动态分裂子代理（${subs.length}）</span>
+        <span class="cwd-pill">来自 Codex 原生 spawn_agent</span>
+      </div>
+      <div class="subagent-list">${itemsHtml}</div>
+    </div>
+  `;
 }
 
 function renderControlDeck(): string {
@@ -649,12 +801,15 @@ function render(force = false): void {
         </div>
         <div class="controls">
           <select id="job-select" class="select">${jobOptions}</select>
+          <button id="btn-fleet-toggle" class="btn ${showFleetAll ? 'btn-active' : ''}">Fleet (${jobs.length})</button>
           <button id="btn-refresh" class="btn">刷新</button>
           ${job.status === 'running' ? '<button id="btn-stop" class="btn btn-danger">Stop</button>' : ''}
         </div>
       </div>
 
       ${renderControlDeck()}
+
+      ${renderFleetStrip(jobs, snapshot.selected_job_id, job.batch_id)}
 
       <div class="live-banner">
         <span class="live-banner-text">${esc(bannerText)}</span>
@@ -674,8 +829,8 @@ function render(force = false): void {
 
       <div class="card">
         <div class="card-title">
-          <span class="card-title-main">${esc(job.title || job.job_id)}</span>
-          <span class="cwd-pill">job: ${esc(job.job_id)} · thread: ${esc(job.thread_id || '-')}</span>
+          <span class="card-title-main">${esc((job.role ? `[${job.role}] ` : '') + (job.title || job.job_id))}</span>
+          <span class="cwd-pill">job: ${esc(job.job_id)} · thread: ${esc(job.thread_id || '-')}${job.worktree ? ' · worktree' : ''}${job.parent_job_id ? ` · from: ${esc(job.parent_job_id)}` : ''}</span>
         </div>
         <div class="meta-grid">
           <div class="meta-item"><div class="meta-label">Model / Effort</div><div class="meta-value">${esc(job.model || 'active')} · ${esc(job.reasoning_effort || 'default')}</div></div>
@@ -708,6 +863,8 @@ function render(force = false): void {
           : ''
       }
 
+      ${renderSubagentsCard(job)}
+
       <div class="card">
         <div class="card-title">
           <span class="card-title-main">实时执行时间线（${visibleEvents.length}/${allEvents.length} 步）</span>
@@ -734,12 +891,23 @@ function render(force = false): void {
       }
 
       ${
-        canMessage
+        canMessage || job.thread_id
           ? `<div class="card">
-              <div class="card-title"><span class="card-title-main">人工纠偏（发回当前 Gemini 对话）</span></div>
+              <div class="card-title"><span class="card-title-main">人工纠偏与线程续跑</span></div>
               <div class="steer-box">
-                <textarea id="steer-input" class="steer-input" placeholder="发现 Codex 改偏了？输入修正指令发给 Gemini...">${esc(steerDraft)}</textarea>
-                <button id="btn-steer" class="btn btn-primary">通知 Gemini</button>
+                <textarea id="steer-input" class="steer-input" placeholder="发现 Codex 改偏或需补充要求？可发给 Gemini 协调，或直接打断/续跑当前 Codex 线程...">${esc(steerDraft)}</textarea>
+                <div class="steer-actions">
+                  ${
+                    job.thread_id
+                      ? `<button id="btn-steer-codex" class="btn ${job.status === 'running' ? 'btn-danger' : 'btn-primary'}">${job.status === 'running' ? '中断并纠偏 Codex' : '基于此线程继续'}</button>`
+                      : ''
+                  }
+                  ${
+                    canMessage
+                      ? '<button id="btn-steer" class="btn btn-primary">通知 Gemini</button>'
+                      : ''
+                  }
+                </div>
               </div>
             </div>`
           : ''
@@ -782,6 +950,33 @@ function render(force = false): void {
     void notifyGemini(`Codex 任务 \`${job.job_id}\`（${job.title || ''}）状态为 \`${job.status}\`，请查看结果并继续验收。`);
   });
 
+  document.getElementById('btn-fleet-toggle')?.addEventListener('click', () => {
+    showFleetAll = !showFleetAll;
+    render(true);
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-fleet-focus').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.dataset.jobId;
+      if (targetId) {
+        autoFollow = true;
+        void refreshSnapshot(targetId, true);
+      }
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-fleet-stop').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.dataset.jobId;
+      if (targetId) void cancelCurrentJob(targetId);
+    });
+  });
+  document.querySelectorAll<HTMLDetailsElement>('details.subagent-step').forEach((el) => {
+    el.addEventListener('toggle', () => {
+      const key = el.dataset.subagentKey;
+      if (!key) return;
+      if (el.open) expandedSubagents.add(key);
+      else expandedSubagents.delete(key);
+    });
+  });
   document.getElementById('job-select')?.addEventListener('change', (e) => {
     autoFollow = true;
     void refreshSnapshot((e.target as HTMLSelectElement).value, true);
@@ -834,6 +1029,11 @@ function render(force = false): void {
       if (steerSelStart !== null && steerSelEnd !== null) steerEl.setSelectionRange(steerSelStart, steerSelEnd);
     }
   }
+  document.getElementById('btn-steer-codex')?.addEventListener('click', () => {
+    const note = steerDraft.trim();
+    if (!note) return;
+    void steerCurrentJob(job.job_id, note);
+  });
   document.getElementById('btn-steer')?.addEventListener('click', () => {
     const note = steerDraft.trim();
     if (!note) return;

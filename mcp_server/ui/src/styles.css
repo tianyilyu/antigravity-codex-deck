@@ -496,12 +496,19 @@ details.step summary {
 
 .steer-box {
   display: flex;
+  flex-direction: column;
   gap: 6px;
-  align-items: flex-start;
+}
+
+.steer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .steer-input {
-  flex: 1;
+  width: 100%;
   min-height: 52px;
   resize: vertical;
   padding: 7px 9px;
@@ -509,6 +516,83 @@ details.step summary {
   background: var(--color-background-primary, #111318);
   border: 1px solid var(--color-border-primary, rgba(255, 255, 255, 0.15));
   font-size: 12.5px;
+}
+
+.fleet-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 7px;
+}
+
+.fleet-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: var(--color-background-primary, #111318);
+  border: 1px solid var(--color-border-secondary, rgba(255, 255, 255, 0.1));
+  min-width: 0;
+}
+
+.fleet-card.active {
+  border-color: var(--color-border-info, rgba(96, 165, 250, 0.55));
+}
+
+.fleet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fleet-title {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.fleet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--color-text-secondary, #9ca3af);
+}
+
+.fleet-step {
+  font-size: 11px;
+  color: var(--color-text-tertiary, #6b7280);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subagent-steps {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.subagent-step-row {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--color-background-secondary, #161920);
+  word-break: break-word;
 }
 
 .muted {

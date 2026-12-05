@@ -171,13 +171,17 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             "codex_start",
             "codex_status",
             "codex_wait",
+            "codex_wait_any",
             "codex_cancel",
             "codex_list_jobs",
             "codex_reply",
+            "codex_reply_start",
+            "codex_steer",
             "codex_review",
             "codex_monitor",
             "codex_monitor_snapshot",
             "codex_app_cancel",
+            "codex_app_steer",
         }
         self.assertEqual(set(tools.keys()), expected)
         for tool in tools.values():
@@ -197,6 +201,7 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(tools["codex_monitor_snapshot"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_app_cancel"].meta["ui"]["visibility"], ["app"])
+        self.assertEqual(tools["codex_app_steer"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_get_defaults"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_set_defaults"].meta["ui"]["visibility"], ["app"])
 
@@ -426,6 +431,11 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
                 model="gpt-6.1-sol",
                 reasoning_effort="max",
                 provider_name="alt",
+                batch_id="background-batch",
+                role="worker",
+                parent_job_id="abcdef012345",
+                worktree=True,
+                sandbox="read-only",
                 task_preview="Long background prompt",
                 title="BG Refactor Job",
                 directive_note="directive",
@@ -441,6 +451,11 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(snap["status"], "completed")
         self.assertEqual(snap["summary"], "BG_DONE")
+        self.assertEqual(snap["batch_id"], "background-batch")
+        self.assertEqual(snap["role"], "worker")
+        self.assertEqual(snap["parent_job_id"], "abcdef012345")
+        self.assertTrue(snap["worktree"])
+        self.assertEqual(snap["sandbox"], "read-only")
         fake_tmp.cleanup.assert_called_once()
         listed = runner.list_jobs(limit=5)
         self.assertEqual(listed[0]["job_id"], handle["job_id"])
@@ -699,6 +714,307 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             waited = await runner.wait_for_job(handle["job_id"], timeout_sec=10)
         self.assertEqual(waited["status"], "completed")
         self.assertEqual(waited["summary"], "WAIT_OK")
+
+    async def test_wait_for_jobs_any_returns_when_first_finishes(self) -> None:
+        jobs = [
+            runner._new_job_record("codex_start", Path("/tmp"), None, None, None)
+            for _ in range(2)
+        ]
+        gates = [asyncio.Event(), asyncio.Event()]
+
+        async def worker(job: dict[str, object], gate: asyncio.Event) -> None:
+            await gate.wait()
+            job["status"] = "completed"
+            job["finished_at"] = runner.time.time()
+
+        tasks = [asyncio.create_task(worker(job, gate)) for job, gate in zip(jobs, gates)]
+        for job, task in zip(jobs, tasks):
+            runner._TASKS[job["job_id"]] = task  # type: ignore[index]
+        waiter = asyncio.create_task(
+            runner.wait_for_jobs(
+                [jobs[0]["job_id"], jobs[0]["job_id"], jobs[1]["job_id"]], "any", 5  # type: ignore[list-item]
+            )
+        )
+        await asyncio.sleep(0.01)
+        gates[0].set()
+        result = await asyncio.wait_for(waiter, timeout=0.5)
+
+        self.assertEqual(result["completed_job_ids"], [jobs[0]["job_id"]])
+        self.assertEqual(result["running_job_ids"], [jobs[1]["job_id"]])
+        self.assertEqual([job["job_id"] for job in result["jobs"]], [job["job_id"] for job in jobs])
+        gates[1].set()
+        await asyncio.gather(*tasks)
+
+    async def test_wait_for_jobs_all_waits_for_every_task(self) -> None:
+        jobs = [
+            runner._new_job_record("codex_start", Path("/tmp"), None, None, None)
+            for _ in range(2)
+        ]
+        gates = [asyncio.Event(), asyncio.Event()]
+
+        async def worker(job: dict[str, object], gate: asyncio.Event) -> None:
+            await gate.wait()
+            job["status"] = "completed"
+            job["finished_at"] = runner.time.time()
+
+        tasks = [asyncio.create_task(worker(job, gate)) for job, gate in zip(jobs, gates)]
+        for job, task in zip(jobs, tasks):
+            runner._TASKS[job["job_id"]] = task  # type: ignore[index]
+        waiter = asyncio.create_task(
+            runner.wait_for_jobs([jobs[0]["job_id"], jobs[1]["job_id"]], "all", 5)  # type: ignore[list-item]
+        )
+        await asyncio.sleep(0.01)
+        gates[0].set()
+        await asyncio.sleep(0.02)
+        self.assertFalse(waiter.done())
+        gates[1].set()
+        result = await asyncio.wait_for(waiter, timeout=0.5)
+
+        self.assertCountEqual(result["completed_job_ids"], [job["job_id"] for job in jobs])
+        self.assertEqual(result["running_job_ids"], [])
+
+    async def test_reply_start_builds_resume_job_with_lineage(self) -> None:
+        with tempfile.TemporaryDirectory() as workspace:
+            fake_tmp = mock.MagicMock()
+            handle = {"ok": True, "job_id": "0123456789ab", "status": "running"}
+            with (
+                mock.patch.object(server, "_prepare_provider_env", return_value=(fake_tmp, {"CODEX_HOME": "/tmp/codex"})),
+                mock.patch.object(server, "start_codex_background_job", return_value=handle) as start,
+            ):
+                result = json.loads(
+                    await server.codex_reply_start(
+                        thread_id="thread_resume123",
+                        prompt="continue the batch",
+                        cwd=workspace,
+                        batch_id="batch-1",
+                        role="implementer",
+                        parent_job_id="abcdef012345",
+                    )
+                )
+
+        self.assertEqual(result, handle)
+        kwargs = start.call_args.kwargs
+        self.assertEqual(kwargs["tool"], "codex_reply_start")
+        self.assertEqual(kwargs["args"][1:3], ["resume", "--json"])
+        self.assertEqual(kwargs["args"][-2:], ["thread_resume123", "-"])
+        self.assertIn("[FOLLOW-UP]\ncontinue the batch", kwargs["stdin_text"])
+        self.assertEqual(kwargs["timeout_sec"], 0)
+        self.assertEqual(kwargs["batch_id"], "batch-1")
+        self.assertEqual(kwargs["role"], "implementer")
+        self.assertEqual(kwargs["parent_job_id"], "abcdef012345")
+        self.assertEqual(kwargs["sandbox"], "workspace-write")
+
+    async def test_steer_cancels_and_inherits_prior_job_fields(self) -> None:
+        running = {
+            "status": "running",
+            "thread_id": "thread_steer123",
+            "cwd": "/tmp/workspace",
+            "batch_id": "batch-7",
+            "role": "reviewer",
+            "sandbox": "read-only",
+            "model": "model-old",
+            "reasoning_effort": "high",
+            "provider_name": "provider-old",
+        }
+        completed = {**running, "status": "cancelled"}
+        start_result = {"ok": True, "job_id": "fedcba987654", "status": "running"}
+        with (
+            mock.patch.object(server.runner, "get_job_status", side_effect=[running, completed]),
+            mock.patch.object(server.runner, "cancel_job", new=mock.AsyncMock()) as cancel,
+            mock.patch.object(server, "codex_reply_start", new=mock.AsyncMock(return_value=json.dumps(start_result))) as reply,
+        ):
+            result = await server._steer_job_impl("abcdef012345", "new direction")
+
+        self.assertEqual(result, start_result)
+        cancel.assert_awaited_once_with("abcdef012345")
+        reply.assert_awaited_once_with(
+            thread_id="thread_steer123",
+            prompt="new direction",
+            cwd="/tmp/workspace",
+            title=None,
+            sandbox="read-only",
+            reasoning_effort="high",
+            model="model-old",
+            provider_name="provider-old",
+            batch_id="batch-7",
+            role="reviewer",
+            parent_job_id="abcdef012345",
+        )
+
+    async def test_steer_reports_missing_thread_id(self) -> None:
+        with mock.patch.object(
+            server.runner, "get_job_status", return_value={"status": "completed", "thread_id": None}
+        ):
+            with self.assertRaisesRegex(ValueError, "Job has no thread_id yet"):
+                await server._steer_job_impl("abcdef012345", "continue")
+
+    async def test_codex_steer_wrapper_serializes_result(self) -> None:
+        result = {"job_id": "fedcba987654", "status": "running"}
+        with mock.patch.object(server, "_steer_job_impl", new=mock.AsyncMock(return_value=result)) as steer:
+            serialized = await server.codex_steer(
+                "abcdef012345", "continue", title="Follow-up", model="model-new"
+            )
+        self.assertEqual(json.loads(serialized), result)
+        steer.assert_awaited_once_with(
+            "abcdef012345", "continue", "Follow-up", None, "model-new", None
+        )
+
+    async def test_codex_wait_any_tool_returns_barrier_result(self) -> None:
+        result = {"ok": True, "wait_mode": "any", "completed_job_ids": ["abcdef012345"]}
+        with mock.patch.object(server, "wait_for_jobs", new=mock.AsyncMock(return_value=result)) as wait:
+            serialized = await server.codex_wait_any(["abcdef012345"], wait_mode="any", timeout_sec=9)
+        self.assertEqual(json.loads(serialized), result)
+        wait.assert_awaited_once_with(["abcdef012345"], wait_mode="any", timeout_sec=9)
+
+    async def test_app_steer_returns_new_job_monitor_snapshot(self) -> None:
+        snapshot = {"selected_job_id": "fedcba987654", "selected_job": {"job_id": "fedcba987654"}}
+        with (
+            mock.patch.object(server, "_steer_job_impl", new=mock.AsyncMock(return_value={"job_id": "fedcba987654"})),
+            mock.patch.object(server, "get_monitor_snapshot", return_value=snapshot) as get_snapshot,
+            mock.patch.object(server, "_with_app_metadata", side_effect=lambda value: value),
+        ):
+            result = await server.codex_app_steer("abcdef012345", "steer from app")
+
+        get_snapshot.assert_called_once_with(job_id="fedcba987654")
+        self.assertEqual(result.structured_content, snapshot)
+
+    async def test_subagent_rollout_tree_and_child_diffs_in_non_git_workspace(self) -> None:
+        root_thread = "thread_root123"
+        child_thread = "thread_child123"
+        linked_thread = "thread_link123"
+        with (
+            tempfile.TemporaryDirectory() as workspace,
+            tempfile.TemporaryDirectory() as sessions_dir,
+            tempfile.TemporaryDirectory() as outside_dir,
+        ):
+            cwd = Path(workspace)
+            sessions = Path(sessions_dir)
+            root_events = [
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "spawn_agent",
+                        "arguments": json.dumps({"task_name": "inspect module"}),
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {
+                            "type": "SubAgentActivity",
+                            "agent_thread_id": child_thread,
+                            "status": "completed",
+                            "model": "child-model",
+                            "reasoning_effort": "medium",
+                            "summary": "child finished",
+                        },
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "SubAgentActivity", "agent_thread_id": "../bad"},
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "SubAgentActivity", "agent_thread_id": linked_thread},
+                    },
+                },
+            ]
+            child_events = [
+                self._file_change_event(
+                    {"shared.py": {"type": "update", "unified_diff": "@@ -1 +1 @@\n-old\n+new"}}
+                ),
+                self._file_change_event({"child.txt": {"type": "add", "content": "one\ntwo\n"}}),
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "agent_message", "text": "CHILD SUMMARY"},
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "SubAgentActivity", "agent_thread_id": root_thread},
+                    },
+                },
+            ]
+            self._write_rollout(sessions, root_thread, root_events)
+            self._write_rollout(sessions, child_thread, child_events)
+            outside_rollout = Path(outside_dir) / f"rollout-{linked_thread}.jsonl"
+            outside_rollout.write_text(
+                json.dumps(self._file_change_event({"secret.txt": {"type": "add", "content": "secret"}})),
+                encoding="utf-8",
+            )
+            symlink = sessions / "2026" / "12" / "04" / f"rollout-{linked_thread}.jsonl"
+            symlink.symlink_to(outside_rollout)
+
+            job = runner._new_job_record("codex_start", cwd, "parent-model", "high", None)
+            job["thread_id"] = root_thread
+            job["status"] = "completed"
+            runner._persist_job(job)
+            with mock.patch.object(runner, "CODEX_SESSIONS_DIR", sessions):
+                selected = runner.get_monitor_snapshot(job["job_id"])["selected_job"]
+
+            files = {item["path"]: item for item in selected["changed_files"]}
+            self.assertEqual(files["shared.py"]["added"], 1)
+            self.assertEqual(files["shared.py"]["removed"], 1)
+            self.assertIn("+new", files["shared.py"]["patch"])
+            self.assertEqual(files["child.txt"]["added"], 2)
+            self.assertNotIn("secret.txt", files)
+            self.assertEqual(len(selected["subagents"]), 1)
+            child = selected["subagents"][0]
+            self.assertEqual(child["thread_id"], child_thread)
+            self.assertEqual(child["task_name"], "inspect module")
+            self.assertEqual(child["model"], "child-model")
+            self.assertEqual(child["reasoning_effort"], "medium")
+            self.assertEqual(child["status"], "completed")
+            self.assertGreaterEqual(child["step_count"], 1)
+            self.assertEqual(child["summary"], "child finished")
+            self.assertLessEqual(len(child["recent_steps"]), 15)
+            self.assertNotIn("subagents", runner.get_job_status(job["job_id"]))
+
+    async def test_list_jobs_includes_fleet_lineage_and_change_totals(self) -> None:
+        job = runner._new_job_record(
+            "codex_start",
+            Path("/tmp"),
+            None,
+            None,
+            None,
+            batch_id="batch-22",
+            role="worker",
+            parent_job_id="abcdef012345",
+            worktree=True,
+            sandbox="read-only",
+        )
+        job["recent_events"] = [{"detail": "step " + ("x" * 130)}]
+        job["changed_files"] = [
+            {"status": "M", "path": "a.py", "added": 4, "removed": 2},
+            {"status": "A", "path": "b.py", "added": 3},
+            {"status": "M", "path": "c.py", "added": "ignored", "removed": 1},
+        ]
+        runner._persist_job(job)
+        listed = runner.list_jobs(limit=1)[0]
+
+        self.assertEqual(listed["batch_id"], "batch-22")
+        self.assertEqual(listed["role"], "worker")
+        self.assertEqual(listed["parent_job_id"], "abcdef012345")
+        self.assertTrue(listed["worktree"])
+        self.assertEqual(len(listed["latest_step"]), 100)
+        self.assertEqual(listed["total_added"], 7)
+        self.assertEqual(listed["total_removed"], 3)
+        job["changed_files"] = [{"status": "M", "path": "empty.txt"}]
+        runner._persist_job(job)
+        self.assertIsNone(runner.list_jobs(limit=1)[0]["total_added"])
+        self.assertIsNone(runner.list_jobs(limit=1)[0]["total_removed"])
 
 
 if __name__ == "__main__":

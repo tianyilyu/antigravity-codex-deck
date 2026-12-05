@@ -14,7 +14,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 DEFAULT_CODEX_BIN = (
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
@@ -246,6 +246,11 @@ def _new_job_record(
     task_preview: str = "",
     title: str | None = None,
     directive_note: str = "",
+    batch_id: str | None = None,
+    role: str | None = None,
+    parent_job_id: str | None = None,
+    worktree: bool = False,
+    sandbox: str = "workspace-write",
 ) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
@@ -259,6 +264,11 @@ def _new_job_record(
         "model": model,
         "reasoning_effort": reasoning_effort,
         "provider_name": provider_name,
+        "batch_id": batch_id,
+        "role": role,
+        "parent_job_id": parent_job_id,
+        "worktree": worktree,
+        "sandbox": sandbox,
         "task_preview": _truncate(task_preview, MAX_PROMPT_CHARS, single_line=False) if task_preview else "",
         "directive_note": directive_note,
         "started_at": now,
@@ -446,30 +456,38 @@ def _change_entries(changes: Any):
                 yield change.get("path") or change.get("raw_path"), change
 
 
-def _collect_rollout_file_diffs(
-    thread_id: str, sessions_dir: Path, cwd: Path
-) -> list[dict[str, Any]]:
+def _find_rollout_paths(thread_id: str, sessions_dir: Path) -> list[Path]:
     if not isinstance(thread_id, str) or not _THREAD_ID_RE.fullmatch(thread_id):
         return []
-
-    sessions_root = sessions_dir.resolve()
-    cwd_root = cwd.resolve()
     try:
-        rollout_paths = [
-            path
-            for path in sessions_root.rglob(f"*{thread_id}.jsonl")
-            if path.name.endswith(f"{thread_id}.jsonl") and not path.is_symlink()
-        ]
-    except OSError:
+        sessions_root = sessions_dir.resolve()
+        paths = sessions_root.rglob(f"*{thread_id}.jsonl")
+        rollout_paths: list[tuple[float, Path]] = []
+        for path in paths:
+            if path.is_symlink() or not path.name.endswith(f"{thread_id}.jsonl"):
+                continue
+            try:
+                stat = path.stat()
+                if path.resolve().is_relative_to(sessions_root) and path.is_file():
+                    rollout_paths.append((stat.st_mtime, path))
+            except (OSError, RuntimeError):
+                continue
+    except (OSError, RuntimeError):
         return []
+    rollout_paths.sort(key=lambda entry: entry[0], reverse=True)
+    return [path for _, path in rollout_paths]
 
-    rollout_paths = [
-        path
-        for path in rollout_paths
-        if path.resolve().is_relative_to(sessions_root) and path.is_file()
-    ]
-    rollout_paths.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+
+def _read_rollout_thread(
+    thread_id: str, sessions_dir: Path, cwd: Path
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    rollout_paths = _find_rollout_paths(thread_id, sessions_dir)
+    if not rollout_paths:
+        return [], [], []
+    cwd_root = cwd.resolve()
     collected: dict[str, dict[str, Any]] = {}
+    activities: list[dict[str, Any]] = []
+    spawn_task_names: list[str] = []
 
     def record_for(raw_path: Any, move_path: Any, kind: str) -> dict[str, Any] | None:
         source = _workspace_file_path(raw_path, cwd_root)
@@ -505,13 +523,34 @@ def _collect_rollout_file_diffs(
                         obj = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("type") == "response_item":
+                        response = obj.get("payload")
+                        if (
+                            isinstance(response, dict)
+                            and response.get("type") == "function_call"
+                            and response.get("name") == "spawn_agent"
+                        ):
+                            arguments = response.get("arguments")
+                            if isinstance(arguments, str):
+                                with contextlib.suppress(ValueError, TypeError):
+                                    arguments = json.loads(arguments)
+                            if isinstance(arguments, dict) and isinstance(arguments.get("task_name"), str):
+                                spawn_task_names.append(arguments["task_name"])
+                        continue
+                    if obj.get("type") != "event_msg":
                         continue
                     payload = obj.get("payload")
                     if not isinstance(payload, dict) or payload.get("type") != "item_completed":
                         continue
                     item = payload.get("item")
-                    if not isinstance(item, dict) or item.get("type") != "FileChange":
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "SubAgentActivity":
+                        activities.append(item)
+                        continue
+                    if item.get("type") != "FileChange":
                         continue
                     for raw_path, change in _change_entries(item.get("changes")):
                         if not isinstance(change, dict):
@@ -577,8 +616,197 @@ def _collect_rollout_file_diffs(
                         target["patch"] = _limited_patch(target["patch"], synthetic)
         except OSError:
             continue
+    seen_task_threads: set[str] = set()
+    started_idx = 0
+    for activity in activities:
+        cid = activity.get("agent_thread_id")
+        if activity.get("kind") == "interacted" or (isinstance(cid, str) and cid in seen_task_threads):
+            continue
+        if isinstance(cid, str) and cid:
+            seen_task_threads.add(cid)
+        if not activity.get("task_name") and started_idx < len(spawn_task_names):
+            activity["task_name"] = spawn_task_names[started_idx]
+        started_idx += 1
+    return list(collected.values()), activities, spawn_task_names
 
+
+def _collect_rollout_file_diffs(
+    thread_id: str, sessions_dir: Path, cwd: Path
+) -> list[dict[str, Any]]:
+    if not isinstance(thread_id, str) or not _THREAD_ID_RE.fullmatch(thread_id):
+        return []
+    collected: dict[str, dict[str, Any]] = {}
+    visited = {thread_id}
+    pending = [thread_id]
+    child_count = 0
+    while pending:
+        current = pending.pop(0)
+        file_diffs, activities, _ = _read_rollout_thread(current, sessions_dir, cwd)
+        for file_diff in file_diffs:
+            if file_diff["path"] not in collected:
+                collected[file_diff["path"]] = {
+                    **file_diff,
+                    "hunks": list(file_diff["hunks"]),
+                    "patch": file_diff["patch"],
+                }
+                continue
+            target = collected[file_diff["path"]]
+            target["added"] += file_diff["added"]
+            target["removed"] += file_diff["removed"]
+            target["hunks"].extend(file_diff["hunks"])
+            target["patch"] = _limited_patch(target["patch"], file_diff["patch"])
+            target["status"] = file_diff["status"]
+        for activity in activities:
+            child_id = activity.get("agent_thread_id")
+            if (
+                isinstance(child_id, str)
+                and _THREAD_ID_RE.fullmatch(child_id)
+                and child_id not in visited
+                and child_count < 20
+                and _find_rollout_paths(child_id, sessions_dir)
+            ):
+                visited.add(child_id)
+                child_count += 1
+                pending.append(child_id)
     return list(collected.values())
+
+
+def _normalize_rollout_item(raw_item: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_item, dict):
+        return None
+    itype = raw_item.get("type")
+    if itype == "UserMessage":
+        return None
+    if itype == "AgentMessage":
+        chunks = [
+            c.get("text", "")
+            for c in (raw_item.get("content") or [])
+            if isinstance(c, dict) and isinstance(c.get("text"), str)
+        ]
+        return {"type": "agent_message", "text": "\n".join(chunks).strip()}
+    if itype == "Reasoning":
+        parts = [s for s in (raw_item.get("summary_text") or []) if isinstance(s, str)]
+        text = " ".join(parts).strip() or str(raw_item.get("text") or "").strip()
+        return {"type": "reasoning", "text": text}
+    if itype == "CommandExecution":
+        cmd = raw_item.get("command")
+        cmd_str = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd or "")
+        return {
+            "type": "command_execution",
+            "command": cmd_str,
+            "aggregated_output": raw_item.get("aggregated_output") or raw_item.get("output") or "",
+            "exit_code": raw_item.get("exit_code"),
+        }
+    if itype == "FileChange":
+        changes = [
+            {"path": p, "kind": ch.get("type", "edit") if isinstance(ch, dict) else "edit"}
+            for p, ch in _change_entries(raw_item.get("changes"))
+            if p
+        ]
+        return {"type": "file_change", "changes": changes}
+    return raw_item
+
+
+def _rollout_steps(thread_id: str, sessions_dir: Path) -> tuple[list[dict[str, Any]], str, str | None]:
+    steps: list[dict[str, Any]] = []
+    summary = ""
+    status: str | None = None
+    for rollout_path in _find_rollout_paths(thread_id, sessions_dir):
+        try:
+            with rollout_path.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    event = obj
+                    if obj.get("type") == "event_msg":
+                        payload = obj.get("payload")
+                        if not isinstance(payload, dict):
+                            continue
+                        payload_type = payload.get("type")
+                        if payload_type in ("task_complete", "turn_completed", "turn.completed"):
+                            status = "completed"
+                        elif payload_type in ("turn_aborted", "error"):
+                            status = "failed"
+                        if payload_type == "item_completed":
+                            payload_type = "item.completed"
+                        elif payload_type == "item_started":
+                            payload_type = "item.started"
+                        raw_item = payload.get("item")
+                        norm_item = _normalize_rollout_item(raw_item) if raw_item is not None else None
+                        if raw_item is not None and norm_item is None:
+                            continue
+                        event = {
+                            "type": payload_type,
+                            "item": norm_item,
+                            "usage": payload.get("usage"),
+                            "message": payload.get("message"),
+                        }
+                    extracted = _extract_event_details(event)
+                    if extracted is None:
+                        continue
+                    kind, detail, _ = extracted
+                    ts = obj.get("timestamp") or obj.get("ts") or ""
+                    steps.append({"ts": ts, "kind": kind, "detail": _truncate(detail, 240)})
+                    if kind == "agent_message":
+                        summary = detail
+        except OSError:
+            continue
+    return steps, summary, status
+
+
+def _attach_rollout_subagents(job: dict[str, Any], sessions_dir: Path | None = None) -> None:
+    root_thread = job.get("thread_id")
+    if not isinstance(root_thread, str) or not _THREAD_ID_RE.fullmatch(root_thread):
+        job["subagents"] = []
+        return
+    sessions = sessions_dir or CODEX_SESSIONS_DIR
+    visited = {root_thread}
+    pending = [root_thread]
+    subagents: list[dict[str, Any]] = []
+    child_count = 0
+    while pending and child_count < 20:
+        parent_thread = pending.pop(0)
+        _, activities, _ = _read_rollout_thread(parent_thread, sessions, Path(job.get("cwd") or "."))
+        for activity in activities:
+            child_id = activity.get("agent_thread_id")
+            if (
+                not isinstance(child_id, str)
+                or not _THREAD_ID_RE.fullmatch(child_id)
+                or child_id in visited
+                or child_count >= 20
+                or not _find_rollout_paths(child_id, sessions)
+            ):
+                continue
+            visited.add(child_id)
+            child_count += 1
+            steps, rollout_summary, rollout_status = _rollout_steps(child_id, sessions)
+            activity_summary = activity.get("summary") or activity.get("result")
+            summary = activity_summary if isinstance(activity_summary, str) else rollout_summary
+            resolved_status = (
+                activity.get("status")
+                or activity.get("state")
+                or rollout_status
+                or ("running" if job.get("status") == "running" else "completed")
+            )
+            subagents.append(
+                {
+                    "thread_id": child_id,
+                    "task_name": activity.get("task_name"),
+                    "kind": activity.get("kind") or "subagent",
+                    "status": resolved_status,
+                    "model": activity.get("model"),
+                    "reasoning_effort": activity.get("reasoning_effort") or activity.get("effort"),
+                    "step_count": len(steps),
+                    "summary": _truncate(summary, 500) if summary else "",
+                    "recent_steps": steps[-15:],
+                }
+            )
+            pending.append(child_id)
+    job["subagents"] = subagents
 
 
 def _enrich_changed_files_from_rollout(
@@ -852,6 +1080,11 @@ async def execute_codex_job(
     task_preview: str = "",
     title: str | None = None,
     directive_note: str = "",
+    batch_id: str | None = None,
+    role: str | None = None,
+    parent_job_id: str | None = None,
+    worktree: bool = False,
+    sandbox: str = "workspace-write",
     env: dict[str, str] | None = None,
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None,
     ctx: Any = None,
@@ -868,7 +1101,23 @@ async def execute_codex_job(
             task_preview=task_preview,
             title=title,
             directive_note=directive_note,
+            batch_id=batch_id,
+            role=role,
+            parent_job_id=parent_job_id,
+            worktree=worktree,
+            sandbox=sandbox,
         )
+    else:
+        for key, value in (
+            ("batch_id", batch_id),
+            ("role", role),
+            ("parent_job_id", parent_job_id),
+        ):
+            job.setdefault(key, value)
+            if job.get(key) is None and value is not None:
+                job[key] = value
+        job.setdefault("worktree", worktree)
+        job.setdefault("sandbox", sandbox)
 
     if not Path(CODEX_BIN).is_file():
         job["status"] = "failed"
@@ -995,6 +1244,11 @@ def start_codex_background_job(
     task_preview: str = "",
     title: str | None = None,
     directive_note: str = "",
+    batch_id: str | None = None,
+    role: str | None = None,
+    parent_job_id: str | None = None,
+    worktree: bool = False,
+    sandbox: str = "workspace-write",
     env: dict[str, str] | None = None,
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None,
 ) -> dict[str, Any]:
@@ -1008,6 +1262,11 @@ def start_codex_background_job(
         task_preview=task_preview,
         title=title,
         directive_note=directive_note,
+        batch_id=batch_id,
+        role=role,
+        parent_job_id=parent_job_id,
+        worktree=worktree,
+        sandbox=sandbox,
     )
     job_id = job["job_id"]
 
@@ -1026,6 +1285,11 @@ def start_codex_background_job(
                 task_preview=task_preview,
                 title=title,
                 directive_note=directive_note,
+                batch_id=batch_id,
+                role=role,
+                parent_job_id=parent_job_id,
+                worktree=worktree,
+                sandbox=sandbox,
                 env=env,
                 tmp_dir=tmp_dir,
                 ctx=None,
@@ -1076,6 +1340,7 @@ def get_job_status(job_id: str, tail_events: int = 10) -> dict[str, Any]:
     rec["recent_events"] = events[-max(1, tail_events) :] if tail_events > 0 else []
     rec.pop("full_events", None)
     rec.pop("diff_preview", None)
+    rec.pop("subagents", None)
     if isinstance(rec.get("changed_files"), list):
         rec["changed_files"] = [
             {k: v for k, v in cf.items() if k != "patch"} if isinstance(cf, dict) else cf
@@ -1095,6 +1360,63 @@ async def wait_for_job(job_id: str, timeout_sec: int = 120) -> dict[str, Any]:
         with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
             await asyncio.wait_for(asyncio.shield(task), timeout=bounded)
     return get_job_status(job_id, tail_events=12)
+
+
+async def wait_for_jobs(
+    job_ids: list[str], wait_mode: Literal["any", "all"] = "any", timeout_sec: int = 120
+) -> dict[str, Any]:
+    valid_ids = list(
+        dict.fromkeys(
+            job_id
+            for job_id in job_ids
+            if isinstance(job_id, str) and _JOB_ID_RE.fullmatch(job_id)
+        )
+    )
+    if not valid_ids:
+        return {"ok": False, "error": "No valid job_ids provided"}
+    if wait_mode not in ("any", "all"):
+        return {"ok": False, "error": f"Invalid wait_mode: {wait_mode}"}
+
+    snapshots = {job_id: get_job_status(job_id, tail_events=8) for job_id in valid_ids}
+    running = [job_id for job_id in valid_ids if snapshots[job_id].get("status") == "running"]
+    completed = [
+        job_id
+        for job_id in valid_ids
+        if snapshots[job_id].get("status") is not None
+        and snapshots[job_id].get("status") != "running"
+    ]
+    if (wait_mode == "any" and completed) or (wait_mode == "all" and not running):
+        return {
+            "ok": True,
+            "wait_mode": wait_mode,
+            "completed_job_ids": completed,
+            "running_job_ids": running,
+            "jobs": [get_job_status(job_id, tail_events=8) for job_id in valid_ids],
+        }
+
+    tasks = [
+        asyncio.shield(_TASKS[job_id])
+        for job_id in valid_ids
+        if job_id in _TASKS and not _TASKS[job_id].done()
+    ]
+    if tasks:
+        bounded_timeout = min(max(1, int(timeout_sec)), 150)
+        await asyncio.wait(
+            tasks,
+            timeout=bounded_timeout,
+            return_when=asyncio.FIRST_COMPLETED if wait_mode == "any" else asyncio.ALL_COMPLETED,
+        )
+
+    jobs = [get_job_status(job_id, tail_events=8) for job_id in valid_ids]
+    completed = [job["job_id"] for job in jobs if job.get("status") not in (None, "running")]
+    running = [job["job_id"] for job in jobs if job.get("status") == "running"]
+    return {
+        "ok": True,
+        "wait_mode": wait_mode,
+        "completed_job_ids": completed,
+        "running_job_ids": running,
+        "jobs": jobs,
+    }
 
 
 async def cancel_job(job_id: str) -> dict[str, Any]:
@@ -1144,8 +1466,34 @@ def list_jobs(limit: int = 10) -> list[dict[str, Any]]:
         by_id[jid] = snap
 
     items = sorted(by_id.values(), key=lambda x: x.get("started_at", 0), reverse=True)[: max(1, limit)]
-    return [
-        {
+    summaries = []
+    for item in items:
+        changed_files = item.get("changed_files") or []
+        has_stats = any(
+            isinstance(changed, dict)
+            and any(
+                isinstance(changed.get(key), int) and not isinstance(changed.get(key), bool)
+                for key in ("added", "removed")
+            )
+            for changed in changed_files
+        )
+        total_added = sum(
+            changed.get("added", 0)
+            for changed in changed_files
+            if isinstance(changed, dict)
+            and isinstance(changed.get("added"), int)
+            and not isinstance(changed.get("added"), bool)
+        ) if has_stats else None
+        total_removed = sum(
+            changed.get("removed", 0)
+            for changed in changed_files
+            if isinstance(changed, dict)
+            and isinstance(changed.get("removed"), int)
+            and not isinstance(changed.get("removed"), bool)
+        ) if has_stats else None
+        recent_events = item.get("recent_events") or []
+        latest_detail = recent_events[-1].get("detail", "") if recent_events and isinstance(recent_events[-1], dict) else ""
+        summaries.append({
             "job_id": item.get("job_id"),
             "title": item.get("title") or _derive_job_title(None, item.get("task_preview") or "", item.get("tool") or "codex"),
             "status": item.get("status"),
@@ -1153,6 +1501,13 @@ def list_jobs(limit: int = 10) -> list[dict[str, Any]]:
             "model": item.get("model"),
             "reasoning_effort": item.get("reasoning_effort"),
             "provider_name": item.get("provider_name"),
+            "batch_id": item.get("batch_id"),
+            "role": item.get("role"),
+            "parent_job_id": item.get("parent_job_id"),
+            "worktree": item.get("worktree", False),
+            "latest_step": _truncate(str(latest_detail or ""), 100),
+            "total_added": total_added,
+            "total_removed": total_removed,
             "elapsed_sec": item.get("elapsed_sec"),
             "started_at": item.get("started_at"),
             "thread_id": item.get("thread_id"),
@@ -1161,9 +1516,8 @@ def list_jobs(limit: int = 10) -> list[dict[str, Any]]:
             "md_log_file": item.get("md_log_file"),
             "event_count": len(item.get("full_events") or item.get("recent_events") or []),
             "changed_files_count": len(item.get("changed_files") or []),
-        }
-        for item in items
-    ]
+        })
+    return summaries
 
 
 def get_monitor_snapshot(job_id: str | None = None, limit: int = 15) -> dict[str, Any]:
@@ -1181,6 +1535,7 @@ def get_monitor_snapshot(job_id: str | None = None, limit: int = 15) -> dict[str
             for changed in selected.get("changed_files") or []
         ]
         _enrich_changed_files_from_rollout(selected)
+        _attach_rollout_subagents(selected)
     return {
         "jobs": jobs,
         "selected_job_id": selected_id,

@@ -10,8 +10,9 @@ Let **Gemini (Antigravity)** handle architecture, human-facing communication, an
 
 ## Why Use This?
 
-1. **Escape Antigravity's 3-Minute MCP Deadline**: Synchronous MCP calls in Antigravity time out at 180 seconds. `codex_start` launches background tasks with **no hard wall-clock cutoff** (`timeout_sec=0`), streamed line-by-line to `~/.codex/worker_jobs/` and monitored live via `codex_status` or the **Codex Monitor** side pane.
-2. **No More Black-Box Waiting**: Open **Codex Monitor** in Antigravity's side pane (`aux_pane`) or left sidebar (`global`) to inspect the exact prompt sent, live reasoning steps, executed commands + stdout/stderr, changed files (`Open` directly in Antigravity), git diffs, token usage, **Stop** button, and **Send Steering to Gemini** feedback box.
+1. **Non-Blocking Multi-Agent Fleet + Native Reactive Wakeup**: Dispatch parallel or long-running Codex tasks through lightweight Antigravity subagent supervisors (`invoke_subagent`) or `codex_wait_any`, keeping your main Gemini conversation responsive at all times while Antigravity wakes the coordinator reactively on milestones or completion.
+2. **Escape Antigravity's 3-Minute MCP Deadline**: Synchronous MCP calls in Antigravity time out at 180 seconds. Both `codex_start` and async follow-up `codex_reply_start` launch background tasks with **no hard wall-clock cutoff** (`timeout_sec=0`), streamed line-by-line to `~/.codex/worker_jobs/`.
+3. **Full Transparency (Outer Fleet + Inner Codex Subagents + Per-File Diffs)**: Open **Codex Monitor** in Antigravity's side pane (`aux_pane`) or left sidebar (`global`) to view concurrent **Fleet** cards, expandable child threads dynamically spawned by Codex CLI (`SubAgentActivity` / `spawn_agent`), exact prompt, live timeline, per-file `+added/-removed` stats and inline colored diffs (both Git repositories and non-Git workspaces via rollout logs), plus **`Open`**, **`Stop`**, **`通知 Gemini`**, and direct **`Steer Codex`** thread redirection.
 3. **Deterministic Model & Effort Controls (Not Just Prompt Wishful Thinking)**: Set `policy_mode` (`auto` | `fallback` | `strict`) directly from the **Codex Monitor** Control Deck bar. Choices persist atomically to `~/.codex/worker_defaults.json` (`0600`) and are enforced on the server via `-m` and `-c model_reasoning_effort=...`.
 4. **Universal + Optional `cc-switch` Multi-Relay Support**: Works out of the box with standard OpenAI API keys or ChatGPT CLI login (`~/.codex/config.toml`), and automatically discovers multiple relays/models/reasoning tiers if you use [`cc-switch`](https://github.com/farion1231/cc-switch).
 5. **Single-File MCP App (Zero Runtime Node Dependency)**: The UI is pre-bundled with `@modelcontextprotocol/ext-apps` into a self-contained HTML artifact (`mcp_server/ui/dist/monitor.html`) compliant with Antigravity's `default-src 'none'` CSP. Runtime requires only Python (`uv`).
@@ -97,21 +98,25 @@ If you prefer registering only the MCP server in `~/.gemini/config/mcp_config.js
 | Tool | Purpose |
 | :--- | :--- |
 | `codex_capabilities` | Inspect active `config.toml`, model catalog, `available_efforts`, `defaults` policy, optional `cc-switch` providers, and optional `/v1/models` probe. |
-| `codex_start` | Launch a background Codex task (`timeout_sec=0` unlimited by default, optional `title`, `worktree=True`). Returns `job_id` immediately. |
+| `codex_start` | Launch an async Codex task (`timeout_sec=0`, optional `title`, `batch_id`, `role`, `worktree=True`). Returns `job_id` immediately. |
+| `codex_reply_start` | Launch an async follow-up turn (`timeout_sec=0`) on an existing `thread_id` (`batch_id`, `role`, `parent_job_id`). |
+| `codex_wait` / `codex_wait_any` | Block cleanly until a single job completes (`codex_wait`) or until `"any"` / `"all"` jobs in a Fleet batch finish (`codex_wait_any`). |
+| `codex_steer` | Interrupt a running Codex job (or resume a finished one) on its `thread_id` with updated guidance linked via `parent_job_id`. |
 | `codex_status` | Poll compact live events, status, `changed_files`, and final `summary` by `job_id`. |
 | `codex_monitor` | Open or refresh the interactive **Codex Monitor** side-pane UI (`aux_pane` & `global`). |
 | `codex_run` | Synchronous execution (`timeout_sec=150` default) with MCP `notifications/progress` streaming for short tasks under 2 minutes. |
-| `codex_reply` | Continue an existing Codex conversation using `thread_id`. |
+| `codex_reply` | Synchronous follow-up turn (`timeout_sec=150`) using `thread_id`. |
 | `codex_review` | Run a read-only code review on uncommitted changes, a branch diff, or a commit. |
 | `codex_cancel` | Terminate a running background job. |
-| `codex_list_jobs` | List recent and active jobs newest-first. |
+| `codex_list_jobs` | List recent and active jobs newest-first with `batch_id`, `role`, `latest_step`, and line-change totals. |
 
 ### App-Only Tools (`visibility: ["app"]`)
 
 Hidden from the LLM to save context tokens; invoked solely by **Codex Monitor**:
-* `codex_monitor_snapshot` — Fetch full timeline (`full_events`), `git diff` preview, `defaults`, and `capabilities`.
+* `codex_monitor_snapshot` — Fetch full timeline (`full_events`), per-file diffs, `subagents` rollout tree, `defaults`, and `capabilities`.
 * `codex_get_defaults` / `codex_set_defaults` — Read and atomically persist `~/.codex/worker_defaults.json` (`0600`).
-* `codex_app_cancel` — Stop a running job from the UI **Stop** button.
+* `codex_app_cancel` — Stop a running job (from the UI **Stop** button or Fleet card).
+* `codex_app_steer` — Interrupt/resume a Codex thread directly from the UI and focus the newly spawned job.
 
 ---
 

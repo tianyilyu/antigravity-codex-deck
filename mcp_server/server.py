@@ -35,6 +35,7 @@ from runner import (  # noqa: E402
     list_jobs,
     start_codex_background_job,
     wait_for_job,
+    wait_for_jobs,
 )
 
 CODEX_HOME_DIR = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
@@ -467,6 +468,17 @@ async def codex_app_cancel(job_id: str) -> CallToolResult:
 
 
 @mcp.tool(meta=APP_ONLY_META)
+async def codex_app_steer(job_id: str, prompt: str) -> CallToolResult:
+    """App-only tool to cancel a worker and continue its Codex thread."""
+    new_job = await _steer_job_impl(job_id, prompt)
+    snap = _with_app_metadata(get_monitor_snapshot(job_id=new_job["job_id"]))
+    return CallToolResult(
+        content=[TextContent(type="text", text="steered")],
+        structuredContent=snap,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
 async def codex_get_defaults() -> CallToolResult:
     """App-only tool returning persisted Model/Effort policy defaults."""
     payload = _with_app_metadata()
@@ -555,6 +567,8 @@ async def codex_run(
         task_preview=prompt.strip(),
         title=title,
         directive_note=ANTI_HEDGING_DIRECTIVE,
+        worktree=worktree,
+        sandbox=sandbox,
         env=env,
         tmp_dir=tmp_dir,
         ctx=ctx,
@@ -573,6 +587,9 @@ async def codex_start(
     provider_name: str | None = None,
     worktree: bool = False,
     timeout_sec: int = 0,
+    batch_id: str | None = None,
+    role: str | None = None,
+    parent_job_id: str | None = None,
 ) -> str:
     """Start a long-running Codex task in the background and return `job_id` immediately.
 
@@ -599,6 +616,11 @@ async def codex_start(
         task_preview=prompt.strip(),
         title=title,
         directive_note=ANTI_HEDGING_DIRECTIVE,
+        batch_id=batch_id,
+        role=role,
+        parent_job_id=parent_job_id,
+        worktree=worktree,
+        sandbox=sandbox,
         env=env,
         tmp_dir=tmp_dir,
     )
@@ -615,6 +637,18 @@ async def codex_status(job_id: str, tail_events: int = 10) -> str:
 async def codex_wait(job_id: str, timeout_sec: int = 120) -> str:
     """Wait up to `timeout_sec` (max 150s) for a background job to finish and wake immediately on completion."""
     return json.dumps(await wait_for_job(job_id, timeout_sec=timeout_sec), ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def codex_wait_any(
+    job_ids: list[str], wait_mode: Literal["any", "all"] = "any", timeout_sec: int = 120
+) -> str:
+    """Wait for any or all background jobs to finish, up to 150 seconds."""
+    return json.dumps(
+        await wait_for_jobs(job_ids, wait_mode=wait_mode, timeout_sec=timeout_sec),
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 @mcp.tool()
@@ -648,16 +682,7 @@ async def codex_reply(
     )
     work_dir = _validate_cwd(cwd)
     tmp_dir, env = _prepare_provider_env(provider_name)
-    full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[FOLLOW-UP]\n{prompt.strip()}"
-    args = [
-        "exec",
-        "resume",
-        "--json",
-        "--skip-git-repo-check",
-        *_common_codex_overrides(sandbox, reasoning_effort, model),
-        thread_id,
-        "-",
-    ]
+    args, full_prompt = _build_resume_command(thread_id, prompt, sandbox, reasoning_effort, model)
     result = await execute_codex_job(
         tool="codex_reply",
         args=args,
@@ -671,9 +696,124 @@ async def codex_reply(
         task_preview=prompt.strip(),
         title=title or f"Follow-up: {prompt.strip()[:40]}",
         directive_note=ANTI_HEDGING_DIRECTIVE,
+        sandbox=sandbox,
         env=env,
         tmp_dir=tmp_dir,
         ctx=ctx,
+    )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+def _build_resume_command(
+    thread_id: str,
+    prompt: str,
+    sandbox: str,
+    reasoning_effort: str | None,
+    model: str | None,
+) -> tuple[list[str], str]:
+    args = [
+        "exec",
+        "resume",
+        "--json",
+        "--skip-git-repo-check",
+        *_common_codex_overrides(sandbox, reasoning_effort, model),
+        thread_id,
+        "-",
+    ]
+    full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[FOLLOW-UP]\n{prompt.strip()}"
+    return args, full_prompt
+
+
+@mcp.tool()
+async def codex_reply_start(
+    thread_id: str,
+    prompt: str,
+    cwd: str,
+    title: str | None = None,
+    sandbox: Literal["read-only", "workspace-write"] = "workspace-write",
+    reasoning_effort: str | None = None,
+    model: str | None = None,
+    provider_name: str | None = None,
+    batch_id: str | None = None,
+    role: str | None = None,
+    parent_job_id: str | None = None,
+    timeout_sec: int = 0,
+) -> str:
+    """Start a background continuation of an existing Codex thread."""
+    model, reasoning_effort, provider_name, _ = _resolve_execution_options(
+        model, reasoning_effort, provider_name
+    )
+    work_dir = _validate_cwd(cwd)
+    tmp_dir, env = _prepare_provider_env(provider_name)
+    args, full_prompt = _build_resume_command(thread_id, prompt, sandbox, reasoning_effort, model)
+    handle = start_codex_background_job(
+        tool="codex_reply_start",
+        args=args,
+        cwd=work_dir,
+        stdin_text=full_prompt,
+        timeout_sec=timeout_sec,
+        include_git_status=(sandbox == "workspace-write"),
+        model=model,
+        reasoning_effort=reasoning_effort,
+        provider_name=provider_name,
+        task_preview=prompt.strip(),
+        title=title or f"Follow-up: {prompt.strip()[:40]}",
+        directive_note=ANTI_HEDGING_DIRECTIVE,
+        batch_id=batch_id,
+        role=role,
+        parent_job_id=parent_job_id,
+        sandbox=sandbox,
+        env=env,
+        tmp_dir=tmp_dir,
+    )
+    return json.dumps(handle, ensure_ascii=False, indent=2)
+
+
+async def _steer_job_impl(
+    job_id: str,
+    prompt: str,
+    title: str | None = None,
+    reasoning_effort: str | None = None,
+    model: str | None = None,
+    provider_name: str | None = None,
+) -> dict[str, Any]:
+    prior = runner.get_job_status(job_id, tail_events=1)
+    if not prior.get("status"):
+        raise ValueError(prior.get("error") or f"Unknown job_id: {job_id}")
+    if prior["status"] == "running":
+        await runner.cancel_job(job_id)
+    prior = runner.get_job_status(job_id, tail_events=1)
+    thread_id = prior.get("thread_id")
+    if not thread_id:
+        raise ValueError("Job has no thread_id yet")
+    result = await codex_reply_start(
+        thread_id=thread_id,
+        prompt=prompt,
+        cwd=prior.get("cwd") or str(Path.cwd()),
+        title=title,
+        sandbox=prior.get("sandbox") or "workspace-write",
+        reasoning_effort=(reasoning_effort if reasoning_effort is not None else prior.get("reasoning_effort")),
+        model=model if model is not None else prior.get("model"),
+        provider_name=provider_name if provider_name is not None else prior.get("provider_name"),
+        batch_id=prior.get("batch_id"),
+        role=prior.get("role"),
+        parent_job_id=job_id,
+    )
+    return json.loads(result)
+
+
+@mcp.tool()
+async def codex_steer(
+    job_id: str,
+    prompt: str,
+    title: str | None = None,
+    reasoning_effort: str | None = None,
+    model: str | None = None,
+    provider_name: str | None = None,
+) -> str:
+    """Cancel a running worker and continue its Codex thread with a new prompt."""
+    result = await _steer_job_impl(
+        job_id, prompt, title, reasoning_effort, model, provider_name
     )
     return json.dumps(result, ensure_ascii=False, indent=2)
 
