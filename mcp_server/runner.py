@@ -46,6 +46,10 @@ DEFAULTS_FILE = Path(
     os.environ.get("CODEX_WORKER_DEFAULTS_FILE")
     or str(Path.home() / ".codex" / "worker_defaults.json")
 ).expanduser()
+SESSION_POLICY_FILE = Path(
+    os.environ.get("CODEX_WORKER_SESSION_POLICY_FILE")
+    or str(Path.home() / ".codex" / "worker_session_policy.json")
+).expanduser()
 _JOB_ID_RE = re.compile(r"^[0-9a-f]{12,32}$")
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 STREAM_LINE_LIMIT = 4 * 1024 * 1024
@@ -60,6 +64,8 @@ _HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$")
 _JOBS: dict[str, dict[str, Any]] = {}
 _PROCS: dict[str, asyncio.subprocess.Process] = {}
 _TASKS: dict[str, asyncio.Task[Any]] = {}
+_SUMMARY_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_RETENTION_MODES = {"keep_all", "auto_archive", "auto_prune"}
 
 
 def is_deprecation_noise(msg: str) -> bool:
@@ -225,6 +231,94 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def _build_job_summary(item: dict[str, Any]) -> dict[str, Any]:
+    job_id = item.get("job_id")
+    live = _JOBS.get(job_id) if isinstance(job_id, str) else None
+    if live is not None:
+        item = live
+    changed_files = item.get("changed_files") or []
+    has_stats = any(
+        isinstance(changed, dict)
+        and any(
+            isinstance(changed.get(key), int) and not isinstance(changed.get(key), bool)
+            for key in ("added", "removed")
+        )
+        for changed in changed_files
+    )
+    total_added = (
+        sum(
+            changed.get("added", 0)
+            for changed in changed_files
+            if isinstance(changed, dict)
+            and isinstance(changed.get("added"), int)
+            and not isinstance(changed.get("added"), bool)
+        )
+        if has_stats
+        else None
+    )
+    total_removed = (
+        sum(
+            changed.get("removed", 0)
+            for changed in changed_files
+            if isinstance(changed, dict)
+            and isinstance(changed.get("removed"), int)
+            and not isinstance(changed.get("removed"), bool)
+        )
+        if has_stats
+        else None
+    )
+    recent_events = item.get("recent_events") or []
+    latest_detail = (
+        recent_events[-1].get("detail", "")
+        if recent_events and isinstance(recent_events[-1], dict)
+        else ""
+    )
+    started_at = item.get("started_at", 0)
+    return {
+        "job_id": item.get("job_id"),
+        "title": item.get("title")
+        or _derive_job_title(None, item.get("task_preview") or "", item.get("tool") or "codex"),
+        "status": item.get("status"),
+        "tool": item.get("tool"),
+        "model": item.get("model"),
+        "reasoning_effort": item.get("reasoning_effort"),
+        "provider_name": item.get("provider_name"),
+        "batch_id": item.get("batch_id"),
+        "role": item.get("role"),
+        "parent_job_id": item.get("parent_job_id"),
+        "worktree": item.get("worktree", False),
+        "latest_step": _truncate(str(latest_detail or ""), 100),
+        "total_added": total_added,
+        "total_removed": total_removed,
+        "elapsed_sec": round(
+            (item.get("finished_at") or time.time()) - started_at, 2
+        )
+        if live is not None
+        else item.get("elapsed_sec"),
+        "started_at": item.get("started_at"),
+        "thread_id": item.get("thread_id"),
+        "cwd": item.get("cwd"),
+        "log_file": item.get("log_file"),
+        "md_log_file": item.get("md_log_file"),
+        "event_count": len(item.get("full_events") or recent_events),
+        "changed_files_count": len(changed_files),
+        "pinned": bool(item.get("pinned", False)),
+        "archived": bool(item.get("archived", False)),
+    }
+
+
+def _cache_job_summary(job: dict[str, Any]) -> None:
+    job_id = job.get("job_id")
+    if not isinstance(job_id, str):
+        return
+    try:
+        stat = (JOBS_DIR / f"{job_id}.json").stat()
+    except OSError:
+        _SUMMARY_CACHE.pop(job_id, None)
+        return
+    _SUMMARY_CACHE[job_id] = (stat.st_mtime_ns, stat.st_size, _build_job_summary(job))
+
+
 def _persist_job(job: dict[str, Any]) -> None:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
@@ -235,6 +329,53 @@ def _persist_job(job: dict[str, Any]) -> None:
     )
     _atomic_write(JOBS_DIR / f"{job['job_id']}.json", json.dumps(payload, ensure_ascii=False, indent=2))
     _atomic_write(JOBS_DIR / f"{job['job_id']}.md", _render_markdown_log(payload))
+    _cache_job_summary(job)
+
+
+def _validate_session_policy(raw: Any, *, strict: bool) -> dict[str, Any]:
+    defaults = {"retention_mode": "keep_all", "retention_keep": 50, "retention_days": 14}
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("Session policy must be an object")
+        return defaults
+    result = dict(defaults)
+    mode = raw.get("retention_mode", defaults["retention_mode"])
+    if isinstance(mode, str) and mode in _RETENTION_MODES:
+        result["retention_mode"] = mode
+    elif strict:
+        raise ValueError(f"Invalid retention_mode: {mode}")
+    for key, minimum, maximum in (("retention_keep", 5, 1000), ("retention_days", 1, 365)):
+        value = raw.get(key, defaults[key])
+        if isinstance(value, int) and not isinstance(value, bool) and minimum <= value <= maximum:
+            result[key] = value
+        elif strict:
+            raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
+    return result
+
+
+def load_session_policy() -> dict[str, Any]:
+    try:
+        raw = json.loads(SESSION_POLICY_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return _validate_session_policy({}, strict=False)
+    return _validate_session_policy(raw, strict=False)
+
+
+def save_session_policy(
+    retention_mode: str, retention_keep: int, retention_days: int
+) -> dict[str, Any]:
+    policy = _validate_session_policy(
+        {
+            "retention_mode": retention_mode,
+            "retention_keep": retention_keep,
+            "retention_days": retention_days,
+        },
+        strict=True,
+    )
+    SESSION_POLICY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(SESSION_POLICY_FILE.parent, 0o700)
+    _atomic_write(SESSION_POLICY_FILE, json.dumps(policy, ensure_ascii=False, indent=2))
+    return policy
 
 
 def _new_job_record(
@@ -258,6 +399,8 @@ def _new_job_record(
     job: dict[str, Any] = {
         "job_id": job_id,
         "title": job_title,
+        "pinned": False,
+        "archived": False,
         "status": "running",
         "tool": tool,
         "cwd": str(cwd),
@@ -1124,6 +1267,7 @@ async def execute_codex_job(
         job["finished_at"] = time.time()
         job["errors"].append(f"Codex binary not found at {CODEX_BIN}")
         _persist_job(job)
+        apply_session_retention()
         if tmp_dir is not None:
             tmp_dir.cleanup()
         return {
@@ -1189,6 +1333,7 @@ async def execute_codex_job(
             job["raw_tail"] = "\n".join(raw_lines)[-1500:]
 
         _persist_job(job)
+        apply_session_retention()
 
         response: dict[str, Any] = {
             "ok": job["status"] == "completed",
@@ -1223,6 +1368,7 @@ async def execute_codex_job(
         job["status"] = "cancelled" if isinstance(sys.exc_info()[1], asyncio.CancelledError) else "failed"
         job["finished_at"] = time.time()
         _persist_job(job)
+        apply_session_retention()
         raise
     finally:
         _PROCS.pop(job["job_id"], None)
@@ -1452,84 +1598,307 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
     return get_job_status(job_id, tail_events=5)
 
 
-def list_jobs(limit: int = 10) -> list[dict[str, Any]]:
+
+def _read_cached_summary(path: Path) -> dict[str, Any] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    cached = _SUMMARY_CACHE.get(path.stem)
+    if cached and cached[:2] == (stat.st_mtime_ns, stat.st_size):
+        return dict(cached[2])
+    try:
+        item = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(item, dict) or not item.get("job_id"):
+        return None
+    summary = _build_job_summary(item)
+    _SUMMARY_CACHE[item["job_id"]] = (stat.st_mtime_ns, stat.st_size, summary)
+    return dict(summary)
+
+
+def _all_job_summaries() -> list[dict[str, Any]]:
     by_id: dict[str, dict[str, Any]] = {}
+    disk_ids: set[str] = set()
     if JOBS_DIR.is_dir():
         for path in JOBS_DIR.glob("*.json"):
-            with contextlib.suppress(Exception):
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("job_id"):
-                    by_id[data["job_id"]] = data
-    for jid, data in _JOBS.items():
-        snap = dict(data)
-        snap["elapsed_sec"] = round((snap.get("finished_at") or time.time()) - snap["started_at"], 2)
-        by_id[jid] = snap
+            disk_ids.add(path.stem)
+            summary = _read_cached_summary(path)
+            if summary is not None:
+                by_id[str(summary["job_id"])] = summary
+    for cached_id in list(_SUMMARY_CACHE):
+        if cached_id not in disk_ids:
+            _SUMMARY_CACHE.pop(cached_id, None)
+    for job_id, item in _JOBS.items():
+        by_id[job_id] = _build_job_summary(item)
+    return list(by_id.values())
 
-    items = sorted(by_id.values(), key=lambda x: x.get("started_at", 0), reverse=True)[: max(1, limit)]
-    summaries = []
-    for item in items:
-        changed_files = item.get("changed_files") or []
-        has_stats = any(
-            isinstance(changed, dict)
-            and any(
-                isinstance(changed.get(key), int) and not isinstance(changed.get(key), bool)
-                for key in ("added", "removed")
-            )
-            for changed in changed_files
+
+def _started_at_value(item: dict[str, Any]) -> float:
+    try:
+        return float(item.get("started_at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _normalize_cwd_filter(cwd_filter: str | None) -> Path | None:
+    return Path(cwd_filter).expanduser().resolve() if cwd_filter else None
+
+
+def _matches_cwd(item: dict[str, Any], cwd_filter: Path | None) -> bool:
+    if cwd_filter is None:
+        return True
+    raw_cwd = item.get("cwd")
+    if not isinstance(raw_cwd, str) or not raw_cwd:
+        return False
+    cwd = Path(raw_cwd).expanduser().resolve()
+    try:
+        return cwd.is_relative_to(cwd_filter)
+    except AttributeError:
+        return str(cwd) == str(cwd_filter) or str(cwd).startswith(
+            str(cwd_filter).rstrip(os.sep) + os.sep
         )
-        total_added = sum(
-            changed.get("added", 0)
-            for changed in changed_files
-            if isinstance(changed, dict)
-            and isinstance(changed.get("added"), int)
-            and not isinstance(changed.get("added"), bool)
-        ) if has_stats else None
-        total_removed = sum(
-            changed.get("removed", 0)
-            for changed in changed_files
-            if isinstance(changed, dict)
-            and isinstance(changed.get("removed"), int)
-            and not isinstance(changed.get("removed"), bool)
-        ) if has_stats else None
-        recent_events = item.get("recent_events") or []
-        latest_detail = recent_events[-1].get("detail", "") if recent_events and isinstance(recent_events[-1], dict) else ""
-        summaries.append({
-            "job_id": item.get("job_id"),
-            "title": item.get("title") or _derive_job_title(None, item.get("task_preview") or "", item.get("tool") or "codex"),
-            "status": item.get("status"),
-            "tool": item.get("tool"),
-            "model": item.get("model"),
-            "reasoning_effort": item.get("reasoning_effort"),
-            "provider_name": item.get("provider_name"),
-            "batch_id": item.get("batch_id"),
-            "role": item.get("role"),
-            "parent_job_id": item.get("parent_job_id"),
-            "worktree": item.get("worktree", False),
-            "latest_step": _truncate(str(latest_detail or ""), 100),
-            "total_added": total_added,
-            "total_removed": total_removed,
-            "elapsed_sec": item.get("elapsed_sec"),
-            "started_at": item.get("started_at"),
-            "thread_id": item.get("thread_id"),
-            "cwd": item.get("cwd"),
-            "log_file": item.get("log_file"),
-            "md_log_file": item.get("md_log_file"),
-            "event_count": len(item.get("full_events") or item.get("recent_events") or []),
-            "changed_files_count": len(item.get("changed_files") or []),
-        })
-    return summaries
 
 
-def get_monitor_snapshot(job_id: str | None = None, limit: int = 15) -> dict[str, Any]:
+def list_jobs(
+    limit: int = 30,
+    include_archived: bool = False,
+    cwd_filter: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    items = _all_job_summaries()
+    base = _normalize_cwd_filter(cwd_filter)
+    if not include_archived:
+        items = [item for item in items if not item.get("archived", False)]
+    items = [item for item in items if _matches_cwd(item, base)]
+    if search:
+        needle = search.casefold()
+        fields = ("title", "job_id", "cwd", "role", "batch_id")
+        items = [
+            item
+            for item in items
+            if any(needle in str(item.get(key) or "").casefold() for key in fields)
+        ]
+    items.sort(
+        key=lambda item: (
+            item.get("status") == "running",
+            bool(item.get("pinned", False)),
+            _started_at_value(item),
+        ),
+        reverse=True,
+    )
+    return items[: max(1, limit)]
+
+
+def get_session_stats() -> dict[str, Any]:
+    total_bytes = 0
+    if JOBS_DIR.is_dir():
+        for pattern in ("*.json", "*.md"):
+            for path in JOBS_DIR.glob(pattern):
+                with contextlib.suppress(OSError):
+                    total_bytes += path.stat().st_size
+    jobs = _all_job_summaries()
+    archived_count = sum(bool(job.get("archived", False)) for job in jobs)
+    return {
+        "total_count": len(jobs),
+        "active_count": len(jobs) - archived_count,
+        "archived_count": archived_count,
+        "pinned_count": sum(bool(job.get("pinned", False)) for job in jobs),
+        "running_count": sum(job.get("status") == "running" for job in jobs),
+        "total_bytes": total_bytes,
+    }
+
+
+def _all_job_records() -> list[dict[str, Any]]:
+    records: dict[str, dict[str, Any]] = {}
+    if JOBS_DIR.is_dir():
+        for path in JOBS_DIR.glob("*.json"):
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if isinstance(item, dict) and isinstance(item.get("job_id"), str):
+                records[item["job_id"]] = item
+    records.update(_JOBS)
+    return list(records.values())
+
+
+def _validate_job_id(job_id: str) -> None:
+    if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+        raise ValueError(f"Invalid job_id: {job_id}")
+
+
+def update_job_metadata(
+    job_id: str,
+    *,
+    title: str | None = None,
+    pinned: bool | None = None,
+    archived: bool | None = None,
+) -> dict[str, Any]:
+    _validate_job_id(job_id)
+    if title is not None and (not isinstance(title, str) or not title.strip()):
+        raise ValueError("title must not be empty")
+    if pinned is not None and not isinstance(pinned, bool):
+        raise ValueError("pinned must be a boolean")
+    if archived is not None and not isinstance(archived, bool):
+        raise ValueError("archived must be a boolean")
+    rec = _load_job_record(job_id)
+    if rec is None:
+        raise ValueError(f"Unknown job_id: {job_id}")
+    target = _JOBS.get(job_id, rec)
+    target.setdefault("pinned", False)
+    target.setdefault("archived", False)
+    if title is not None:
+        target["title"] = title.strip()
+    if pinned is not None:
+        target["pinned"] = pinned
+    if archived is not None:
+        target["archived"] = archived
+    _persist_job(target)
+    return _load_job_record(job_id) or dict(target)
+
+
+def delete_job_files(job_id: str) -> bool:
+    _validate_job_id(job_id)
+    rec = _load_job_record(job_id)
+    if rec is not None and rec.get("status") == "running":
+        raise ValueError("Cannot delete a running job")
+    removed = False
+    for suffix in (".json", ".md"):
+        path = JOBS_DIR / f"{job_id}{suffix}"
+        try:
+            path.unlink()
+            removed = True
+        except FileNotFoundError:
+            pass
+    _JOBS.pop(job_id, None)
+    _SUMMARY_CACHE.pop(job_id, None)
+    return removed
+
+
+def apply_session_retention(policy: dict[str, Any] | None = None) -> dict[str, int]:
+    settings = load_session_policy() if policy is None else _validate_session_policy(policy, strict=True)
+    result = {"archived": 0, "deleted": 0}
+    mode = settings["retention_mode"]
+    if mode == "keep_all":
+        return result
+    candidates = [
+        item
+        for item in _all_job_records()
+        if item.get("status") != "running" and not item.get("pinned", False)
+    ]
+    if mode == "auto_archive":
+        candidates = [item for item in candidates if not item.get("archived", False)]
+    candidates.sort(key=_started_at_value, reverse=True)
+    cutoff = time.time() - settings["retention_days"] * 86400
+    for index, item in enumerate(candidates):
+        if index < settings["retention_keep"] and _started_at_value(item) >= cutoff:
+            continue
+        job_id = item.get("job_id")
+        if mode == "auto_archive":
+            update_job_metadata(job_id, archived=True)
+            result["archived"] += 1
+        elif delete_job_files(job_id):
+            result["deleted"] += 1
+    return result
+
+
+def manage_sessions(
+    action: str,
+    *,
+    job_id: str | None = None,
+    title: str | None = None,
+    retention_mode: str | None = None,
+    retention_keep: int | None = None,
+    retention_days: int | None = None,
+    cwd_filter: str | None = None,
+) -> dict[str, Any]:
+    actions = {
+        "pin", "unpin", "rename", "archive", "unarchive", "delete",
+        "archive_completed", "clear_completed", "clear_archived", "set_retention",
+        "apply_retention",
+    }
+    if action not in actions:
+        raise ValueError(f"Invalid session action: {action}")
+    counts = {"updated": 0, "archived": 0, "deleted": 0}
+    response: dict[str, Any] = {"action": action}
+    if action in {"pin", "unpin", "rename", "archive", "unarchive", "delete"}:
+        if job_id is None:
+            raise ValueError(f"job_id is required for {action}")
+        if action == "rename" and title is None:
+            raise ValueError("title is required for rename")
+        if action == "delete":
+            counts["deleted"] = int(delete_job_files(job_id))
+        else:
+            changes: dict[str, Any] = {}
+            if action in {"pin", "unpin"}:
+                changes["pinned"] = action == "pin"
+            elif action in {"archive", "unarchive"}:
+                changes["archived"] = action == "archive"
+                counts["archived"] = int(action == "archive")
+            else:
+                changes["title"] = title
+            update_job_metadata(job_id, **changes)
+            counts["updated"] = 1
+    elif action == "set_retention":
+        current = load_session_policy()
+        response["session_policy"] = save_session_policy(
+            retention_mode if retention_mode is not None else current["retention_mode"],
+            retention_keep if retention_keep is not None else current["retention_keep"],
+            retention_days if retention_days is not None else current["retention_days"],
+        )
+    elif action == "apply_retention":
+        counts.update(apply_session_retention())
+        counts["updated"] = counts["archived"]
+    else:
+        base = _normalize_cwd_filter(cwd_filter)
+        records = [item for item in _all_job_records() if _matches_cwd(item, base)]
+        for item in records:
+            if item.get("status") == "running" or item.get("pinned", False):
+                continue
+            archived = bool(item.get("archived", False))
+            if action == "archive_completed":
+                if archived:
+                    continue
+                update_job_metadata(item["job_id"], archived=True)
+                counts["updated"] += 1
+                counts["archived"] += 1
+            elif action == "clear_archived":
+                if archived:
+                    counts["deleted"] += int(delete_job_files(item["job_id"]))
+            else:
+                counts["deleted"] += int(delete_job_files(item["job_id"]))
+    response.update(counts)
+    response["session_stats"] = get_session_stats()
+    return response
+
+
+def get_monitor_snapshot(
+    job_id: str | None = None,
+    limit: int = 30,
+    include_archived: bool = False,
+    cwd_filter: str | None = None,
+    search: str | None = None,
+) -> dict[str, Any]:
     """Return full rich payload for the Codex Monitor MCP App UI."""
-    jobs = list_jobs(limit=limit)
+    jobs = list_jobs(
+        limit=limit,
+        include_archived=include_archived,
+        cwd_filter=cwd_filter,
+        search=search,
+    )
     selected_id = job_id
     if not selected_id and jobs:
-        running = next((j["job_id"] for j in jobs if j.get("status") == "running"), None)
-        selected_id = running or jobs[0].get("job_id")
+        selected_id = next(
+            (job["job_id"] for job in jobs if job.get("status") == "running"),
+            jobs[0].get("job_id"),
+        )
     selected = _load_job_record(selected_id) if selected_id else None
     if selected is not None:
         selected = dict(selected)
+        selected.setdefault("pinned", False)
+        selected.setdefault("archived", False)
         selected["changed_files"] = [
             dict(changed) if isinstance(changed, dict) else changed
             for changed in selected.get("changed_files") or []
@@ -1540,4 +1909,5 @@ def get_monitor_snapshot(job_id: str | None = None, limit: int = 15) -> dict[str
         "jobs": jobs,
         "selected_job_id": selected_id,
         "selected_job": selected,
+        "session_stats": get_session_stats(),
     }

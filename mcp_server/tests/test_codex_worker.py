@@ -100,22 +100,28 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmp_jobs = tempfile.TemporaryDirectory()
         self._tmp_defaults = tempfile.TemporaryDirectory()
+        self._tmp_policy = tempfile.TemporaryDirectory()
         self._orig_jobs_dir = runner.JOBS_DIR
         self._orig_runner_defaults_file = runner.DEFAULTS_FILE
         self._orig_server_defaults_file = server.DEFAULTS_FILE
+        self._orig_session_policy_file = runner.SESSION_POLICY_FILE
         runner.JOBS_DIR = Path(self._tmp_jobs.name)
         runner.DEFAULTS_FILE = Path(self._tmp_defaults.name) / "worker_defaults.json"
+        runner.SESSION_POLICY_FILE = Path(self._tmp_policy.name) / "worker_session_policy.json"
         server.DEFAULTS_FILE = runner.DEFAULTS_FILE
         runner._JOBS.clear()
         runner._PROCS.clear()
         runner._TASKS.clear()
+        runner._SUMMARY_CACHE.clear()
 
     def tearDown(self) -> None:
         runner.JOBS_DIR = self._orig_jobs_dir
         runner.DEFAULTS_FILE = self._orig_runner_defaults_file
         server.DEFAULTS_FILE = self._orig_server_defaults_file
+        runner.SESSION_POLICY_FILE = self._orig_session_policy_file
         self._tmp_jobs.cleanup()
         self._tmp_defaults.cleanup()
+        self._tmp_policy.cleanup()
 
     @staticmethod
     def _write_rollout(sessions: Path, thread_id: str, events: list[dict[str, object]]) -> Path:
@@ -123,6 +129,29 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         rollout.parent.mkdir(parents=True, exist_ok=True)
         rollout.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
         return rollout
+
+    def _create_job(
+        self,
+        *,
+        cwd: str = "/tmp",
+        started_at: float | None = None,
+        status: str = "completed",
+        title: str = "Session",
+        pinned: bool = False,
+        archived: bool = False,
+        batch_id: str | None = None,
+        role: str | None = None,
+    ) -> dict[str, object]:
+        job = runner._new_job_record(
+            "codex_start", Path(cwd), None, None, None, title=title, batch_id=batch_id, role=role
+        )
+        job["status"] = status
+        job["started_at"] = started_at if started_at is not None else runner.time.time()
+        job["finished_at"] = None if status == "running" else runner.time.time()
+        job["pinned"] = pinned
+        job["archived"] = archived
+        runner._persist_job(job)
+        return job
 
     @staticmethod
     def _file_change_event(changes: dict[str, dict[str, str]]) -> dict[str, object]:
@@ -181,6 +210,7 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             "codex_monitor",
             "codex_monitor_snapshot",
             "codex_app_cancel",
+            "codex_app_manage_sessions",
             "codex_app_steer",
         }
         self.assertEqual(set(tools.keys()), expected)
@@ -201,6 +231,7 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(tools["codex_monitor_snapshot"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_app_cancel"].meta["ui"]["visibility"], ["app"])
+        self.assertEqual(tools["codex_app_manage_sessions"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_app_steer"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_get_defaults"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_set_defaults"].meta["ui"]["visibility"], ["app"])
@@ -284,6 +315,7 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(server.DEFAULTS_FILE.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(result.structured_content["defaults"]["policy_mode"], "fallback")
         self.assertIn("capabilities", result.structured_content)
+        self.assertIn("session_policy", result.structured_content)
 
     def test_collect_capabilities_without_cc_switch(self) -> None:
         with tempfile.TemporaryDirectory() as codex_home:
@@ -1015,6 +1047,201 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         runner._persist_job(job)
         self.assertIsNone(runner.list_jobs(limit=1)[0]["total_added"])
         self.assertIsNone(runner.list_jobs(limit=1)[0]["total_removed"])
+
+    def test_summary_cache_reuses_disk_summary_and_syncs_metadata(self) -> None:
+        job = self._create_job(title="Original")
+        job_id = str(job["job_id"])
+        runner._JOBS.pop(job_id)
+        with mock.patch.object(runner.json, "loads", side_effect=AssertionError("unexpected parse")):
+            self.assertEqual(runner.list_jobs()[0]["job_id"], job_id)
+
+        runner.update_job_metadata(job_id, title="Renamed", pinned=True)
+        listed = next(item for item in runner.list_jobs() if item["job_id"] == job_id)
+        self.assertEqual(listed["title"], "Renamed")
+        self.assertTrue(listed["pinned"])
+        runner.update_job_metadata(job_id, archived=True)
+        self.assertNotIn(job_id, {item["job_id"] for item in runner.list_jobs()})
+        archived = next(item for item in runner.list_jobs(include_archived=True) if item["job_id"] == job_id)
+        self.assertTrue(archived["archived"])
+
+        (runner.JOBS_DIR / f"{job_id}.json").unlink()
+        (runner.JOBS_DIR / f"{job_id}.md").unlink()
+        runner.list_jobs()
+        self.assertNotIn(job_id, runner._SUMMARY_CACHE)
+
+    def test_legacy_job_summaries_default_pin_and_archive_flags(self) -> None:
+        job = self._create_job()
+        job_id = str(job["job_id"])
+        runner._JOBS.pop(job_id)
+        path = runner.JOBS_DIR / f"{job_id}.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.pop("pinned")
+        record.pop("archived")
+        path.write_text(json.dumps(record), encoding="utf-8")
+        runner._SUMMARY_CACHE.clear()
+        summary = next(item for item in runner.list_jobs() if item["job_id"] == job_id)
+        self.assertFalse(summary["pinned"])
+        self.assertFalse(summary["archived"])
+
+    def test_session_lifecycle_metadata_sorting_and_delete_safety(self) -> None:
+        now = runner.time.time()
+        older_pinned = self._create_job(started_at=now - 20, pinned=True, title="Pinned")
+        recent = self._create_job(started_at=now, title="Recent")
+        running = self._create_job(started_at=now - 100, status="running", title="Running")
+        older_id = str(older_pinned["job_id"])
+        recent_id = str(recent["job_id"])
+        running_id = str(running["job_id"])
+
+        self.assertEqual(runner.list_jobs()[0]["job_id"], running_id)
+        self.assertEqual(runner.list_jobs()[1]["job_id"], older_id)
+        runner.manage_sessions("unpin", job_id=older_id)
+        runner.manage_sessions("pin", job_id=recent_id)
+        runner.manage_sessions("rename", job_id=recent_id, title="Renamed session")
+        recent["summary"] = "stream update"
+        runner._persist_job(recent)
+        live_summary = next(item for item in runner.list_jobs() if item["job_id"] == recent_id)
+        self.assertEqual(live_summary["title"], "Renamed session")
+        self.assertTrue(live_summary["pinned"])
+        runner.manage_sessions("archive", job_id=recent_id)
+        self.assertNotIn(recent_id, {item["job_id"] for item in runner.list_jobs()})
+        snap = runner.get_monitor_snapshot(job_id=recent_id)
+        self.assertEqual(snap["selected_job"]["job_id"], recent_id)
+        self.assertTrue(snap["selected_job"]["archived"])
+        self.assertIn("session_stats", snap)
+        runner.manage_sessions("unarchive", job_id=recent_id)
+        self.assertEqual(
+            next(item["title"] for item in runner.list_jobs() if item["job_id"] == recent_id),
+            "Renamed session",
+        )
+        with self.assertRaises(ValueError):
+            runner.update_job_metadata(recent_id, title="  ")
+        with self.assertRaises(ValueError):
+            runner.delete_job_files(running_id)
+        self.assertTrue(runner.delete_job_files(recent_id))
+        self.assertFalse((runner.JOBS_DIR / f"{recent_id}.json").exists())
+        self.assertNotIn(recent_id, runner._SUMMARY_CACHE)
+
+    def test_session_filtering_and_stats_count_job_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "workspace"
+            nested = root / "project"
+            sibling = Path(temp) / "workspace-copy"
+            nested.mkdir(parents=True)
+            sibling.mkdir()
+            inside = self._create_job(
+                cwd=str(nested), title="Needle task", batch_id="batch-x", role="reviewer"
+            )
+            root_job = self._create_job(cwd=str(root), title="Root task")
+            outside = self._create_job(cwd=str(sibling), title="Needle outside")
+            filtered = runner.list_jobs(cwd_filter=str(root))
+            self.assertEqual(
+                {item["job_id"] for item in filtered},
+                {inside["job_id"], root_job["job_id"]},
+            )
+            searched = runner.list_jobs(search="BATCH-X")
+            self.assertEqual([item["job_id"] for item in searched], [inside["job_id"]])
+            self.assertNotIn(outside["job_id"], {item["job_id"] for item in filtered})
+
+        runner.update_job_metadata(str(inside["job_id"]), pinned=True)
+        runner.update_job_metadata(str(root_job["job_id"]), archived=True)
+        stats = runner.get_session_stats()
+        self.assertEqual(stats["total_count"], 3)
+        self.assertEqual(stats["active_count"], 2)
+        self.assertEqual(stats["archived_count"], 1)
+        self.assertEqual(stats["pinned_count"], 1)
+        self.assertEqual(stats["running_count"], 0)
+        expected_bytes = sum(path.stat().st_size for path in runner.JOBS_DIR.glob("*.json"))
+        expected_bytes += sum(path.stat().st_size for path in runner.JOBS_DIR.glob("*.md"))
+        self.assertEqual(stats["total_bytes"], expected_bytes)
+
+    def test_retention_modes_protect_pinned_running_and_respect_age(self) -> None:
+        now = runner.time.time()
+        jobs = [self._create_job(started_at=now - index * 60) for index in range(7)]
+        pinned = self._create_job(started_at=now - 1000, pinned=True)
+        running = self._create_job(started_at=now - 2000, status="running")
+        keep_policy = {"retention_mode": "keep_all", "retention_keep": 5, "retention_days": 14}
+        self.assertEqual(runner.apply_session_retention(keep_policy), {"archived": 0, "deleted": 0})
+
+        archive_policy = {
+            "retention_mode": "auto_archive",
+            "retention_keep": 5,
+            "retention_days": 14,
+        }
+        self.assertEqual(runner.apply_session_retention(archive_policy), {"archived": 2, "deleted": 0})
+        self.assertTrue(runner._JOBS[str(pinned["job_id"])]["pinned"])
+        self.assertEqual(runner._JOBS[str(running["job_id"])]["status"], "running")
+        self.assertEqual(
+            runner.apply_session_retention(
+                {"retention_mode": "auto_prune", "retention_keep": 5, "retention_days": 14}
+            ),
+            {"archived": 0, "deleted": 2},
+        )
+        self.assertIn(str(pinned["job_id"]), runner._JOBS)
+        self.assertIn(str(running["job_id"]), runner._JOBS)
+        self.assertEqual(len(jobs), 7)
+
+        for job in jobs:
+            runner.delete_job_files(str(job["job_id"]))
+        old = self._create_job(started_at=now - 20 * 86400)
+        fresh = [self._create_job(started_at=now - index * 60) for index in range(4)]
+        age_result = runner.apply_session_retention(archive_policy)
+        self.assertTrue(runner._JOBS[str(old["job_id"])]["archived"])
+        self.assertEqual(age_result["archived"], 1)
+        self.assertTrue(all(not runner._JOBS[str(job["job_id"])]["archived"] for job in fresh))
+
+    def test_session_policy_validation_permissions_and_defaults_separation(self) -> None:
+        self.assertEqual(
+            runner.load_session_policy(),
+            {"retention_mode": "keep_all", "retention_keep": 50, "retention_days": 14},
+        )
+        runner.DEFAULTS_FILE.write_text('{"policy_mode": "strict"}', encoding="utf-8")
+        saved = runner.save_session_policy("auto_archive", 25, 30)
+        self.assertEqual(runner.load_session_policy(), saved)
+        self.assertEqual(runner.SESSION_POLICY_FILE.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(runner.SESSION_POLICY_FILE.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(json.loads(runner.DEFAULTS_FILE.read_text())["policy_mode"], "strict")
+        with self.assertRaises(ValueError):
+            runner.save_session_policy("invalid", 1, 500)
+        runner.SESSION_POLICY_FILE.write_text('{"retention_keep": 2}', encoding="utf-8")
+        self.assertEqual(runner.load_session_policy()["retention_keep"], 50)
+        runner.SESSION_POLICY_FILE.write_text('{"retention_mode": []}', encoding="utf-8")
+        self.assertEqual(runner.load_session_policy()["retention_mode"], "keep_all")
+        result = runner.manage_sessions(
+            "set_retention", retention_mode="auto_prune", retention_keep=12, retention_days=7
+        )
+        self.assertEqual(result["session_policy"]["retention_mode"], "auto_prune")
+
+    def test_bulk_session_actions_skip_running_pinned_and_filter_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "scope"
+            root.mkdir()
+            inside = self._create_job(cwd=str(root))
+            pinned = self._create_job(cwd=str(root), pinned=True)
+            running = self._create_job(cwd=str(root), status="running")
+            outside = self._create_job(cwd=str(Path(temp) / "outside"))
+            archived = runner.manage_sessions("archive_completed", cwd_filter=str(root))
+            self.assertEqual(archived["archived"], 1)
+            self.assertTrue(runner._JOBS[str(inside["job_id"])]["archived"])
+            self.assertFalse(runner._JOBS[str(pinned["job_id"])]["archived"])
+            self.assertEqual(runner._JOBS[str(running["job_id"])]["status"], "running")
+            self.assertFalse(runner._JOBS[str(outside["job_id"])]["archived"])
+            cleared = runner.manage_sessions("clear_archived", cwd_filter=str(root))
+            self.assertEqual(cleared["deleted"], 1)
+            self.assertNotIn(str(inside["job_id"]), runner._JOBS)
+            self._create_job(cwd=str(root), title="Clear completed")
+            clear_completed = runner.manage_sessions("clear_completed", cwd_filter=str(root))
+            self.assertEqual(clear_completed["deleted"], 1)
+            self.assertIn(str(pinned["job_id"]), runner._JOBS)
+            self.assertIn(str(running["job_id"]), runner._JOBS)
+
+    async def test_app_manage_sessions_deletes_selected_job_and_selects_next(self) -> None:
+        selected = self._create_job(title="Selected")
+        remaining = self._create_job(title="Remaining")
+        with mock.patch.object(server, "_with_app_metadata", side_effect=lambda payload: payload):
+            result = await server.codex_app_manage_sessions("delete", job_id=str(selected["job_id"]))
+        self.assertEqual(result.structured_content["selected_job_id"], remaining["job_id"])
+        self.assertEqual(result.structured_content["session_action"]["deleted"], 1)
+        self.assertIn("session_stats", result.structured_content)
 
 
 if __name__ == "__main__":

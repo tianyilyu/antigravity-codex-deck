@@ -14,7 +14,7 @@
    * 多路并发 **Fleet 协作总览卡片**（角色、状态、最新动作、`+新增/-删除` 行数、一键聚焦与中止）与 Codex 内部 `spawn_agent` 动态派生的**子代理树状轨迹**；
    * 完整派单 Prompt 与任务标题、可筛选时间线（思考、命令与输出、文件变更、报错）；
    * **Git 与非 Git 目录均支持的行级 Diff**（Git 仓库通过工作区/父仓采集，非 Git 目录直接由 Codex rollout 日志提取 `FileChange`）；
-   * 一键 **`Open`** 跳转文件、一键 **`Stop`** 中止进程、以及 **`通知 Gemini`** 与 **`中断并纠偏 Codex`** 双通道指令框。
+   * 一键 **`Open`** 跳转文件、一键 **`Stop`** 中止进程、**`通知 Gemini` / `中断并纠偏 Codex`** 双通道指令框，以及可折叠的 **历史与会话管理抽屉**（支持 `★` 置顶保护、改名、归档、安全删除、按项目 `cwd` 与关键词过滤，以及可配置自动归档/清理保留策略）。
 4. **用控制栏一键按钮硬锁定模型与推理强度（告别玄学 Prompt）**：在 **Codex Monitor** 顶部既可使用**一键强度按钮**（`auto` | `low` | `medium` | `high` | `xhigh` | `max`，选中固定强度时自动切为 `strict` 锁定），也可精细调节 `Provider`、`Model` 与策略模式（`auto` / `fallback` / `strict`），持久化写入 `~/.codex/worker_defaults.json`（`0600`），由服务端通过 `-m` 与 `-c model_reasoning_effort=...` 硬性执行。
 5. **开箱即用 + 可选 `cc-switch` 多中转站联动**：纯官方 `OPENAI_API_KEY` / `codex login` 用户零配置直接可用；如果你使用 [`cc-switch`](https://github.com/farion1231/cc-switch) 管理多条公益站/中转站线路，插件会自动发现全部线路并支持单次任务临时隔离切换。
 6. **单文件前端（运行时零 Node 依赖）**：前端通过 `@modelcontextprotocol/ext-apps` 与 `esbuild` 预打包为单个自包含 HTML（[monitor.html](mcp_server/ui/dist/monitor.html)），严格遵守 Antigravity 默认 `default-src 'none'` CSP；运行时仅需 Python（`uv`）。
@@ -72,7 +72,7 @@ cd antigravity-codex-deck
 
 ---
 
-## MCP 工具一览（共 18 个）
+## MCP 工具一览（共 19 个）
 
 ### 模型可调用工具（13 个）
 
@@ -91,13 +91,14 @@ cd antigravity-codex-deck
 | `codex_cancel` | 中止运行中的后台任务。 |
 | `codex_list_jobs` | 按时间倒序列出最近与运行中任务（含 `batch_id`、`role`、`latest_step`、`+added/-removed` 汇总）。 |
 
-### UI 专用工具（5 个，`visibility: ["app"]`）
+### UI 专用工具（6 个，`visibility: ["app"]`）
 
 对大模型隐藏以节省上下文 token，仅由 **Codex Monitor** 界面调用：
-* `codex_monitor_snapshot` — 获取完整时间线（`full_events`）、行级 Diff、`subagents` 子线程树、`defaults` 与 `capabilities`。
+* `codex_monitor_snapshot` — 获取完整时间线（`full_events`）、行级 Diff、`subagents` 子线程树、`defaults`、`capabilities` 与会话统计。
 * `codex_get_defaults` / `codex_set_defaults` — 读写 `~/.codex/worker_defaults.json`（`0600`）。
 * `codex_app_cancel` — 从界面 **Stop** 按钮或 Fleet 卡片直接中止任务。
 * `codex_app_steer` — 从界面输入框直接中止/续跑当前 Codex 线程并切换聚焦。
+* `codex_app_manage_sessions` — 置顶（Pin）、改名、归档/恢复、删除、批量清理与保存保留策略（`~/.codex/worker_session_policy.json`）。
 
 ---
 

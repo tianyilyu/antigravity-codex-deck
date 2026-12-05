@@ -406,6 +406,7 @@ def _collect_capabilities(query_remote_models: bool = False) -> dict:
 def _with_app_metadata(payload: dict | None = None) -> dict:
     result = dict(payload or {})
     result["defaults"] = load_defaults()
+    result["session_policy"] = runner.load_session_policy()
     result["capabilities"] = _collect_capabilities(query_remote_models=False)
     return result
 
@@ -447,9 +448,23 @@ async def codex_monitor(job_id: str | None = None) -> CallToolResult:
 
 
 @mcp.tool(meta=APP_ONLY_META)
-async def codex_monitor_snapshot(job_id: str | None = None) -> CallToolResult:
+async def codex_monitor_snapshot(
+    job_id: str | None = None,
+    include_archived: bool = False,
+    cwd_filter: str | None = None,
+    search: str | None = None,
+    limit: int = 30,
+) -> CallToolResult:
     """App-only tool for polling live Codex job state and full event logs."""
-    snap = _with_app_metadata(get_monitor_snapshot(job_id=job_id))
+    snap = _with_app_metadata(
+        get_monitor_snapshot(
+            job_id=job_id,
+            include_archived=include_archived,
+            cwd_filter=cwd_filter,
+            search=search,
+            limit=limit,
+        )
+    )
     return CallToolResult(
         content=[TextContent(type="text", text="ok")],
         structuredContent=snap,
@@ -474,6 +489,47 @@ async def codex_app_steer(job_id: str, prompt: str) -> CallToolResult:
     snap = _with_app_metadata(get_monitor_snapshot(job_id=new_job["job_id"]))
     return CallToolResult(
         content=[TextContent(type="text", text="steered")],
+        structuredContent=snap,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def codex_app_manage_sessions(
+    action: str,
+    job_id: str | None = None,
+    title: str | None = None,
+    retention_mode: str | None = None,
+    retention_keep: int | None = None,
+    retention_days: int | None = None,
+    include_archived: bool = False,
+    cwd_filter: str | None = None,
+    search: str | None = None,
+    limit: int = 30,
+) -> CallToolResult:
+    """App-only session lifecycle controls and retention settings."""
+    action_result = runner.manage_sessions(
+        action,
+        job_id=job_id,
+        title=title,
+        retention_mode=retention_mode,
+        retention_keep=retention_keep,
+        retention_days=retention_days,
+        cwd_filter=cwd_filter,
+    )
+    selected_job_id = job_id
+    if selected_job_id and runner._load_job_record(selected_job_id) is None:
+        selected_job_id = None
+    snap = get_monitor_snapshot(
+        job_id=selected_job_id,
+        include_archived=include_archived,
+        cwd_filter=cwd_filter,
+        search=search,
+        limit=limit,
+    )
+    snap["session_action"] = action_result
+    snap = _with_app_metadata(snap)
+    return CallToolResult(
+        content=[TextContent(type="text", text=action)],
         structuredContent=snap,
     )
 

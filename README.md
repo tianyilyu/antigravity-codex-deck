@@ -12,7 +12,7 @@ Let **Gemini (Antigravity)** handle architecture, human-facing communication, an
 
 1. **Non-Blocking Multi-Agent Fleet + Native Reactive Wakeup**: Dispatch parallel or long-running Codex tasks through lightweight Antigravity subagent supervisors (`invoke_subagent`) or `codex_wait_any`, keeping your main Gemini conversation responsive at all times while Antigravity wakes the coordinator reactively on milestones or completion.
 2. **Escape Antigravity's 3-Minute MCP Deadline**: Synchronous MCP calls in Antigravity time out at 180 seconds. Both `codex_start` and async follow-up `codex_reply_start` launch background tasks with **no hard wall-clock cutoff** (`timeout_sec=0`), streamed line-by-line to `~/.codex/worker_jobs/`.
-3. **Full Transparency (Outer Fleet + Inner Codex Subagents + Per-File Diffs)**: Open **Codex Monitor** in Antigravity's side pane (`aux_pane`) or left sidebar (`global`) to view concurrent **Fleet** cards, expandable child threads dynamically spawned by Codex CLI (`SubAgentActivity` / `spawn_agent`), exact prompt, live timeline, per-file `+added/-removed` stats and inline colored diffs (both Git repositories via `git rev-parse --show-toplevel` and non-Git workspaces via rollout logs), plus **`Open`**, **`Stop`**, **`通知 Gemini`**, and direct **`Steer Codex`** thread redirection.
+3. **Full Transparency (Outer Fleet + Inner Codex Subagents + Session Manager + Per-File Diffs)**: Open **Codex Monitor** in Antigravity's side pane (`aux_pane`) or left sidebar (`global`) to view concurrent **Fleet** cards, expandable child threads dynamically spawned by Codex CLI (`SubAgentActivity` / `spawn_agent`), exact prompt, live timeline, per-file `+added/-removed` stats and inline colored diffs (both Git repositories via `git rev-parse --show-toplevel` and non-Git workspaces via rollout logs), plus **`Open`**, **`Stop`**, **`通知 Gemini`**, **`Steer Codex`**, and the collapsible **Session Manager** (`pin`/`rename`/`archive`/`delete`, workspace filter, search, and configurable retention policies backed by a cached summary index).
 4. **Deterministic Model & Effort Controls (1-Click Pills + 3-Mode Policy)**: Switch effort in 1 click via quick pills (`auto`, `low`, `medium`, `high`, `xhigh`, `max`) or fine-tune `policy_mode` (`auto` | `fallback` | `strict`) in **Codex Monitor**. Choices persist atomically to `~/.codex/worker_defaults.json` (`0600`) and are enforced server-side via `-m` and `-c model_reasoning_effort=...`.
 5. **Universal + Optional `cc-switch` Multi-Relay Support**: Works out of the box with standard OpenAI API keys or ChatGPT CLI login (`~/.codex/config.toml`), and automatically discovers multiple relays/models/reasoning tiers if you use [`cc-switch`](https://github.com/farion1231/cc-switch).
 6. **Single-File MCP App (Zero Runtime Node Dependency)**: The UI is pre-bundled with `@modelcontextprotocol/ext-apps` into a self-contained HTML artifact (`mcp_server/ui/dist/monitor.html`) compliant with Antigravity's `default-src 'none'` CSP. Runtime requires only Python (`uv`).
@@ -113,10 +113,11 @@ If you prefer registering only the MCP server in `~/.gemini/config/mcp_config.js
 ### App-Only Tools (`visibility: ["app"]`)
 
 Hidden from the LLM to save context tokens; invoked solely by **Codex Monitor**:
-* `codex_monitor_snapshot` — Fetch full timeline (`full_events`), per-file diffs, `subagents` rollout tree, `defaults`, and `capabilities`.
+* `codex_monitor_snapshot` — Fetch full timeline (`full_events`), per-file diffs, `subagents` rollout tree, `defaults`, `capabilities`, `session_policy`, and `session_stats`.
 * `codex_get_defaults` / `codex_set_defaults` — Read and atomically persist `~/.codex/worker_defaults.json` (`0600`).
 * `codex_app_cancel` — Stop a running job (from the UI **Stop** button or Fleet card).
 * `codex_app_steer` — Interrupt/resume a Codex thread directly from the UI and focus the newly spawned job.
+* `codex_app_manage_sessions` — Pin, rename, archive/restore, delete, bulk-clean sessions, and configure retention policies (`~/.codex/worker_session_policy.json`).
 
 ---
 

@@ -64,6 +64,10 @@ interface JobSummary {
   latest_step?: string;
   total_added?: number | null;
   total_removed?: number | null;
+  pinned?: boolean;
+  archived?: boolean;
+  cwd?: string;
+  started_at?: number;
 }
 
 interface JobDetail extends JobSummary {
@@ -103,12 +107,29 @@ interface CapabilitiesInfo {
   available_efforts?: string[];
 }
 
+interface SessionPolicy {
+  retention_mode: 'keep_all' | 'auto_archive' | 'auto_prune';
+  retention_keep: number;
+  retention_days: number;
+}
+
+interface SessionStats {
+  total_count: number;
+  active_count: number;
+  archived_count: number;
+  pinned_count: number;
+  running_count: number;
+  total_bytes: number;
+}
+
 interface MonitorSnapshot {
   jobs?: JobSummary[];
   selected_job_id?: string | null;
   selected_job?: JobDetail | null;
   defaults?: DefaultsConfig;
   capabilities?: CapabilitiesInfo;
+  session_policy?: SessionPolicy;
+  session_stats?: SessionStats;
 }
 
 type FilterMode = 'key' | 'all' | 'reasoning' | 'errors';
@@ -124,6 +145,13 @@ let statusNotice = '';
 let filterMode: FilterMode = 'all';
 let autoFollow = true;
 let showFleetAll = false;
+let showSessionManager = false;
+let sessionIncludeArchived = false;
+let sessionScopeCwd = false;
+let sessionSearch = '';
+let editingTitleJobId: string | null = null;
+let editingTitleDraft = '';
+let confirmActionKey: string | null = null;
 let lastRenderSignature = '';
 const expandedSteps = new Set<string>();
 const expandedDiffs = new Set<string>();
@@ -264,13 +292,19 @@ function humanizeStep(ev: FullEvent): { badge: string; title: string; isMarkdown
   return { badge: ev.kind, title: ev.detail.split('\n')[0].trim(), isMarkdown: false };
 }
 
+function activeCwdFilter(): string | undefined {
+  if (!sessionScopeCwd) return undefined;
+  return snapshot.selected_job?.cwd || snapshot.jobs?.find((j) => j.cwd)?.cwd || undefined;
+}
+
 function buildRenderSignature(snap: MonitorSnapshot): string {
   const job = snap.selected_job;
   const jobsKey = (snap.jobs || [])
-    .map((j) => `${j.job_id}:${j.status}:${j.event_count}:${j.latest_step || ''}`)
+    .map((j) => `${j.job_id}:${j.status}:${j.pinned ? 1 : 0}:${j.archived ? 1 : 0}:${j.title || ''}:${j.event_count}:${j.latest_step || ''}`)
     .join('|');
   const defKey = JSON.stringify(snap.defaults || {});
-  if (!job) return `empty|${jobsKey}|${defKey}|${showFleetAll}|${statusNotice}`;
+  const sesKey = `${showSessionManager}:${sessionIncludeArchived}:${sessionScopeCwd}:${sessionSearch}:${editingTitleJobId || ''}:${confirmActionKey || ''}:${JSON.stringify(snap.session_policy || {})}:${JSON.stringify(snap.session_stats || {})}`;
+  if (!job) return `empty|${jobsKey}|${defKey}|${sesKey}|${showFleetAll}|${statusNotice}`;
   const evs = job.full_events || [];
   const lastStep = evs.length ? evs[evs.length - 1].step : 0;
   const saKey = (job.subagents || [])
@@ -279,6 +313,7 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
   return [
     jobsKey,
     defKey,
+    sesKey,
     job.job_id,
     job.status,
     lastStep,
@@ -333,9 +368,17 @@ async function refreshSnapshot(jobId?: string, forceRender = false): Promise<voi
   if (inFlight) return;
   inFlight = true;
   try {
+    const args: Record<string, unknown> = {
+      include_archived: sessionIncludeArchived,
+      limit: showSessionManager ? 60 : 30,
+    };
+    if (jobId) args.job_id = jobId;
+    const cwdFilt = activeCwdFilter();
+    if (cwdFilt) args.cwd_filter = cwdFilt;
+    if (sessionSearch.trim()) args.search = sessionSearch.trim();
     const res = await app.callServerTool({
       name: 'codex_monitor_snapshot',
-      arguments: jobId ? { job_id: jobId } : {},
+      arguments: args,
     });
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
@@ -347,6 +390,47 @@ async function refreshSnapshot(jobId?: string, forceRender = false): Promise<voi
     render(true);
   } finally {
     inFlight = false;
+  }
+}
+
+async function manageSessionsAction(
+  action: string,
+  extra: Record<string, unknown> = {},
+  noticeText?: string,
+): Promise<void> {
+  if (inFlight) return;
+  inFlight = true;
+  if (noticeText) statusNotice = noticeText;
+  render(true);
+  try {
+    const args: Record<string, unknown> = {
+      action,
+      include_archived: sessionIncludeArchived,
+      limit: showSessionManager ? 60 : 30,
+      ...extra,
+    };
+    const cwdFilt = activeCwdFilter();
+    if (cwdFilt && !('cwd_filter' in args)) args.cwd_filter = cwdFilt;
+    if (sessionSearch.trim() && !('search' in args)) args.search = sessionSearch.trim();
+    const res = await app.callServerTool({
+      name: 'codex_app_manage_sessions',
+      arguments: args,
+    });
+    if (res.structuredContent) {
+      snapshot = res.structuredContent as MonitorSnapshot;
+      confirmActionKey = null;
+      if (action === 'rename') {
+        editingTitleJobId = null;
+        editingTitleDraft = '';
+      }
+      if (!noticeText) statusNotice = `会话操作完成 (${action})`;
+    }
+  } catch (err) {
+    statusNotice = `操作失败: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    inFlight = false;
+    render(true);
+    syncPolling();
   }
 }
 
@@ -476,6 +560,118 @@ async function notifyGemini(text: string): Promise<void> {
     statusNotice = `发送失败: ${err instanceof Error ? err.message : String(err)}`;
   }
   render(true);
+}
+
+function renderSessionManager(jobs: JobSummary[]): string {
+  if (!showSessionManager) return '';
+  const stats = snapshot.session_stats || {
+    total_count: jobs.length,
+    active_count: jobs.filter((j) => !j.archived).length,
+    archived_count: jobs.filter((j) => j.archived).length,
+    pinned_count: jobs.filter((j) => j.pinned).length,
+    running_count: jobs.filter((j) => j.status === 'running').length,
+    total_bytes: 0,
+  };
+  const policy = snapshot.session_policy || {
+    retention_mode: 'keep_all',
+    retention_keep: 50,
+    retention_days: 14,
+  };
+
+  const rowsHtml = jobs.length
+    ? jobs
+        .map((j) => {
+          const isSelected = j.job_id === snapshot.selected_job_id;
+          const cwdBase = j.cwd ? j.cwd.split('/').filter(Boolean).pop() || j.cwd : '';
+          const diffBadge =
+            typeof j.total_added === 'number' || typeof j.total_removed === 'number'
+              ? `<span class="stat-add">+${j.total_added ?? 0}</span><span class="stat-del">-${j.total_removed ?? 0}</span>`
+              : '';
+          const delConfirm = confirmActionKey === `del:${j.job_id}`;
+          const titlePart =
+            editingTitleJobId === j.job_id
+              ? `<input id="session-rename-input" class="session-search" value="${esc(editingTitleDraft)}" style="max-width:240px;" />
+                 <button type="button" class="btn btn-primary btn-ses-rename-save" data-job-id="${esc(j.job_id)}">保存</button>
+                 <button type="button" class="btn btn-ses-rename-cancel">取消</button>`
+              : `<button type="button" class="btn btn-pin ${j.pinned ? 'pinned' : ''}" data-job-id="${esc(j.job_id)}" data-pinned="${j.pinned ? '1' : '0'}" title="${j.pinned ? '取消置顶' : '置顶保护'}">${j.pinned ? '★' : '☆'}</button>
+                 <span class="session-title-text" title="${esc(j.title || j.job_id)}">${esc(j.title || j.job_id)}</span>
+                 <span class="badge badge-${esc(j.status)}">${esc(j.status)}</span>
+                 ${j.archived ? '<span class="step-kind">已归档</span>' : ''}`;
+
+          return `
+            <div class="session-row ${isSelected ? 'active' : ''} ${j.archived ? 'archived' : ''}">
+              <div class="session-main">
+                <div class="session-title-line">${titlePart}</div>
+                <div class="fleet-meta">
+                  <span>${esc(j.job_id)}</span>
+                  ${cwdBase ? `<span title="${esc(j.cwd || '')}">📁 ${esc(cwdBase)}</span>` : ''}
+                  <span>${esc(j.elapsed_sec ?? 0)}s</span>
+                  ${diffBadge}
+                </div>
+              </div>
+              <div class="controls">
+                ${
+                  editingTitleJobId === j.job_id
+                    ? ''
+                    : `<button type="button" class="btn btn-ses-open ${isSelected ? 'btn-active' : ''}" data-job-id="${esc(j.job_id)}">打开</button>
+                       <button type="button" class="btn btn-ses-rename" data-job-id="${esc(j.job_id)}" data-title="${esc(j.title || '')}">改名</button>
+                       <button type="button" class="btn btn-ses-archive" data-job-id="${esc(j.job_id)}" data-archived="${j.archived ? '1' : '0'}">${j.archived ? '恢复' : '归档'}</button>
+                       ${
+                         j.status === 'running'
+                           ? ''
+                           : `<button type="button" class="btn ${delConfirm ? 'btn-danger' : ''} btn-ses-delete" data-job-id="${esc(j.job_id)}">${delConfirm ? '确认删除?' : '删除'}</button>`
+                       }`
+                }
+              </div>
+            </div>
+          `;
+        })
+        .join('')
+    : '<div class="muted">当前过滤条件下无历史会话记录（可取消搜索或打开“含归档”）</div>';
+
+  const modeOpts = [
+    ['keep_all', '永久保留 (手动整理)'],
+    ['auto_archive', '超限自动归档 (保护置顶)'],
+    ['auto_prune', '超限自动清理 (保护置顶)'],
+  ]
+    .map(([v, lbl]) => `<option value="${v}" ${policy.retention_mode === v ? 'selected' : ''}>${lbl}</option>`)
+    .join('');
+
+  const clearDoneConfirm = confirmActionKey === 'bulk:clear_completed';
+  const clearArchConfirm = confirmActionKey === 'bulk:clear_archived';
+  const sizeKb = Math.round((stats.total_bytes || 0) / 1024);
+
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span class="card-title-main">历史与会话管理（活跃 ${stats.active_count} · 置顶 ${stats.pinned_count} · 归档 ${stats.archived_count} · ${sizeKb} KB）</span>
+        <button type="button" id="btn-ses-close" class="btn">收起</button>
+      </div>
+      <div class="session-toolbar">
+        <input id="session-search" class="session-search" placeholder="搜索标题 / ID / 目录..." value="${esc(sessionSearch)}" />
+        <button type="button" id="btn-ses-cwd" class="btn ${sessionScopeCwd ? 'btn-active' : ''}">仅看当前项目</button>
+        <button type="button" id="btn-ses-archived" class="btn ${sessionIncludeArchived ? 'btn-active' : ''}">含归档 (${stats.archived_count})</button>
+      </div>
+      <div class="session-retention-bar">
+        <div class="controls">
+          <span class="effort-pills-label">保留策略:</span>
+          <select id="ret-mode" class="select" style="max-width:170px;">${modeOpts}</select>
+          <span class="effort-pills-label">保留</span>
+          <input id="ret-keep" type="number" min="5" max="1000" class="input-num" value="${esc(policy.retention_keep)}" />
+          <span class="effort-pills-label">条 /</span>
+          <input id="ret-days" type="number" min="1" max="365" class="input-num" value="${esc(policy.retention_days)}" />
+          <span class="effort-pills-label">天</span>
+          <button type="button" id="btn-ret-save" class="btn btn-primary">应用策略</button>
+        </div>
+        <div class="controls">
+          <button type="button" id="btn-bulk-archive" class="btn">归档已完成</button>
+          <button type="button" id="btn-bulk-clear-arch" class="btn ${clearArchConfirm ? 'btn-danger' : ''}">${clearArchConfirm ? '确认清空归档?' : '清空归档'}</button>
+          <button type="button" id="btn-bulk-clear-done" class="btn ${clearDoneConfirm ? 'btn-danger' : ''}">${clearDoneConfirm ? '确认清理已完成?' : '清理已完成'}</button>
+        </div>
+      </div>
+      <div class="session-list">${rowsHtml}</div>
+    </div>
+  `;
 }
 
 function renderFleetStrip(jobs: JobSummary[], selectedJobId: string | null | undefined, selectedBatchId?: string | null): string {
@@ -678,12 +874,18 @@ function render(force = false): void {
   const prevTimelineTop = prevTimeline ? prevTimeline.scrollTop : 0;
   const prevTimelineHeight = prevTimeline ? prevTimeline.scrollHeight : 0;
   const activeEl = document.activeElement as HTMLElement | null;
-  const wasSteerFocused = activeEl?.id === 'steer-input';
-  const steerSelStart = wasSteerFocused ? (activeEl as HTMLTextAreaElement).selectionStart : null;
-  const steerSelEnd = wasSteerFocused ? (activeEl as HTMLTextAreaElement).selectionEnd : null;
+  const focusedId = activeEl?.id || '';
+  const focusedSelStart =
+    activeEl && ('selectionStart' in activeEl) ? (activeEl as HTMLInputElement).selectionStart : null;
+  const focusedSelEnd =
+    activeEl && ('selectionEnd' in activeEl) ? (activeEl as HTMLInputElement).selectionEnd : null;
 
   lastRenderSignature = sig;
   const jobs = snapshot.jobs || [];
+  const stats = snapshot.session_stats;
+  const sessionBtnLabel = stats
+    ? `历史 (${stats.active_count}${stats.archived_count ? `/${stats.total_count}` : ''})`
+    : `历史 (${jobs.length})`;
   const caps = app.getHostCapabilities();
   const canMessage = Boolean(caps?.message);
 
@@ -691,7 +893,8 @@ function render(force = false): void {
     .map((j) => {
       const selected = j.job_id === snapshot.selected_job_id ? 'selected' : '';
       const shortTitle = j.title || j.job_id.slice(0, 8);
-      return `<option value="${esc(j.job_id)}" ${selected}>[${esc(j.status)}] ${esc(shortTitle)} · ${j.elapsed_sec ?? 0}s</option>`;
+      const pinMark = j.pinned ? '★ ' : '';
+      return `<option value="${esc(j.job_id)}" ${selected}>${pinMark}[${esc(j.status)}] ${esc(shortTitle)} · ${j.elapsed_sec ?? 0}s</option>`;
     })
     .join('');
 
@@ -700,16 +903,21 @@ function render(force = false): void {
       <div class="shell">
         <div class="topbar">
           <div class="title-row">Codex Monitor</div>
-          <div class="controls"><button id="btn-refresh" class="btn">刷新</button></div>
+          <div class="controls">
+            <button id="btn-session-toggle" class="btn ${showSessionManager ? 'btn-active' : ''}">${esc(sessionBtnLabel)}</button>
+            <button id="btn-refresh" class="btn">刷新</button>
+          </div>
         </div>
         ${renderControlDeck()}
+        ${renderSessionManager(jobs)}
         ${statusNotice ? `<div class="muted">${esc(statusNotice)}</div>` : ''}
         <div class="card">
-          <div class="muted">暂无 Codex 执行记录。在对话中派发 <code>codex_start</code> 或 <code>codex_run</code> 后，这里将实时显示每一步命令、行级 Diff 与指令。</div>
+          <div class="muted">暂无可展示的活动记录（若记录已归档或被过滤，可在上方“历史”开关打开“含归档”找回）。</div>
         </div>
       </div>
     `;
     bindDeckHandlers();
+    bindSessionHandlers(focusedId, focusedSelStart, focusedSelEnd);
     document.getElementById('btn-refresh')?.addEventListener('click', () => void refreshSnapshot(undefined, true));
     return;
   }
@@ -801,6 +1009,7 @@ function render(force = false): void {
         </div>
         <div class="controls">
           <select id="job-select" class="select">${jobOptions}</select>
+          <button id="btn-session-toggle" class="btn ${showSessionManager ? 'btn-active' : ''}">${esc(sessionBtnLabel)}</button>
           <button id="btn-fleet-toggle" class="btn ${showFleetAll ? 'btn-active' : ''}">Fleet (${jobs.length})</button>
           <button id="btn-refresh" class="btn">刷新</button>
           ${job.status === 'running' ? '<button id="btn-stop" class="btn btn-danger">Stop</button>' : ''}
@@ -808,6 +1017,8 @@ function render(force = false): void {
       </div>
 
       ${renderControlDeck()}
+
+      ${renderSessionManager(jobs)}
 
       ${renderFleetStrip(jobs, snapshot.selected_job_id, job.batch_id)}
 
@@ -916,6 +1127,7 @@ function render(force = false): void {
   `;
 
   bindDeckHandlers();
+  bindSessionHandlers(focusedId, focusedSelStart, focusedSelEnd);
 
   const timelineEl = document.getElementById('timeline-box');
   if (timelineEl) {
@@ -1024,9 +1236,9 @@ function render(force = false): void {
     steerEl.addEventListener('input', () => {
       steerDraft = steerEl.value;
     });
-    if (wasSteerFocused) {
+    if (focusedId === 'steer-input') {
       steerEl.focus();
-      if (steerSelStart !== null && steerSelEnd !== null) steerEl.setSelectionRange(steerSelStart, steerSelEnd);
+      if (focusedSelStart !== null && focusedSelEnd !== null) steerEl.setSelectionRange(focusedSelStart, focusedSelEnd);
     }
   }
   document.getElementById('btn-steer-codex')?.addEventListener('click', () => {
@@ -1040,6 +1252,150 @@ function render(force = false): void {
     void notifyGemini(
       `[Codex Monitor 纠偏反馈] 任务 \`${job.job_id}\`（状态：${job.status}，模型：${job.model || 'default'}）：\n${note}\n\n请据此核查并修正后续执行方案。`,
     );
+  });
+}
+
+function bindSessionHandlers(
+  focusedId: string,
+  focusedSelStart: number | null,
+  focusedSelEnd: number | null,
+): void {
+  const toggleBtn = document.getElementById('btn-session-toggle');
+  toggleBtn?.addEventListener('click', () => {
+    showSessionManager = !showSessionManager;
+    confirmActionKey = null;
+    if (showSessionManager) {
+      void refreshSnapshot(snapshot.selected_job_id ?? undefined, true);
+    } else {
+      render(true);
+    }
+  });
+  document.getElementById('btn-ses-close')?.addEventListener('click', () => {
+    showSessionManager = false;
+    confirmActionKey = null;
+    render(true);
+  });
+
+  const searchEl = document.getElementById('session-search') as HTMLInputElement | null;
+  if (searchEl) {
+    searchEl.addEventListener('input', () => {
+      sessionSearch = searchEl.value;
+      void refreshSnapshot(snapshot.selected_job_id ?? undefined, true);
+    });
+    if (focusedId === 'session-search') {
+      searchEl.focus();
+      if (focusedSelStart !== null && focusedSelEnd !== null) searchEl.setSelectionRange(focusedSelStart, focusedSelEnd);
+    }
+  }
+
+  const renameEl = document.getElementById('session-rename-input') as HTMLInputElement | null;
+  if (renameEl) {
+    renameEl.addEventListener('input', () => {
+      editingTitleDraft = renameEl.value;
+    });
+    if (focusedId === 'session-rename-input') {
+      renameEl.focus();
+      if (focusedSelStart !== null && focusedSelEnd !== null) renameEl.setSelectionRange(focusedSelStart, focusedSelEnd);
+    }
+  }
+
+  document.getElementById('btn-ses-cwd')?.addEventListener('click', () => {
+    sessionScopeCwd = !sessionScopeCwd;
+    void refreshSnapshot(snapshot.selected_job_id ?? undefined, true);
+  });
+  document.getElementById('btn-ses-archived')?.addEventListener('click', () => {
+    sessionIncludeArchived = !sessionIncludeArchived;
+    void refreshSnapshot(snapshot.selected_job_id ?? undefined, true);
+  });
+
+  document.getElementById('btn-ret-save')?.addEventListener('click', () => {
+    const mode = (document.getElementById('ret-mode') as HTMLSelectElement | null)?.value || 'keep_all';
+    const keep = Number((document.getElementById('ret-keep') as HTMLInputElement | null)?.value || 50);
+    const days = Number((document.getElementById('ret-days') as HTMLInputElement | null)?.value || 14);
+    void manageSessionsAction(
+      'set_retention',
+      { retention_mode: mode, retention_keep: keep, retention_days: days },
+      `已保存保留策略 (${mode}, ${keep}条 / ${days}天)`,
+    );
+  });
+
+  document.getElementById('btn-bulk-archive')?.addEventListener('click', () => {
+    void manageSessionsAction('archive_completed', {}, '已归档已完成且未置顶的历史记录');
+  });
+  document.getElementById('btn-bulk-clear-arch')?.addEventListener('click', () => {
+    if (confirmActionKey !== 'bulk:clear_archived') {
+      confirmActionKey = 'bulk:clear_archived';
+      render(true);
+      return;
+    }
+    void manageSessionsAction('clear_archived', {}, '已清空归档记录（置顶与运行中除外）');
+  });
+  document.getElementById('btn-bulk-clear-done')?.addEventListener('click', () => {
+    if (confirmActionKey !== 'bulk:clear_completed') {
+      confirmActionKey = 'bulk:clear_completed';
+      render(true);
+      return;
+    }
+    void manageSessionsAction('clear_completed', {}, '已清理已完成记录（置顶与运行中除外）');
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('.btn-pin').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.jobId;
+      const isPinned = btn.dataset.pinned === '1';
+      if (id) void manageSessionsAction(isPinned ? 'unpin' : 'pin', { job_id: id });
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-ses-open').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.jobId;
+      if (id) {
+        autoFollow = true;
+        void refreshSnapshot(id, true);
+      }
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-ses-rename').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      editingTitleJobId = btn.dataset.jobId || null;
+      editingTitleDraft = btn.dataset.title || '';
+      confirmActionKey = null;
+      render(true);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-ses-rename-save').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.jobId;
+      const next = editingTitleDraft.trim();
+      if (id && next) void manageSessionsAction('rename', { job_id: id, title: next }, `已重命名为：${next}`);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-ses-rename-cancel').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      editingTitleJobId = null;
+      editingTitleDraft = '';
+      render(true);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-ses-archive').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.jobId;
+      const isArch = btn.dataset.archived === '1';
+      if (id) void manageSessionsAction(isArch ? 'unarchive' : 'archive', { job_id: id });
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-ses-delete').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.jobId;
+      if (!id) return;
+      const key = `del:${id}`;
+      if (confirmActionKey !== key) {
+        confirmActionKey = key;
+        render(true);
+        return;
+      }
+      void manageSessionsAction('delete', { job_id: id }, `已删除记录 ${id}`);
+    });
   });
 }
 
