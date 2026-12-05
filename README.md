@@ -12,10 +12,10 @@ Let **Gemini (Antigravity)** handle architecture, human-facing communication, an
 
 1. **Non-Blocking Multi-Agent Fleet + Native Reactive Wakeup**: Dispatch parallel or long-running Codex tasks through lightweight Antigravity subagent supervisors (`invoke_subagent`) or `codex_wait_any`, keeping your main Gemini conversation responsive at all times while Antigravity wakes the coordinator reactively on milestones or completion.
 2. **Escape Antigravity's 3-Minute MCP Deadline**: Synchronous MCP calls in Antigravity time out at 180 seconds. Both `codex_start` and async follow-up `codex_reply_start` launch background tasks with **no hard wall-clock cutoff** (`timeout_sec=0`), streamed line-by-line to `~/.codex/worker_jobs/`.
-3. **Full Transparency (Outer Fleet + Inner Codex Subagents + Per-File Diffs)**: Open **Codex Monitor** in Antigravity's side pane (`aux_pane`) or left sidebar (`global`) to view concurrent **Fleet** cards, expandable child threads dynamically spawned by Codex CLI (`SubAgentActivity` / `spawn_agent`), exact prompt, live timeline, per-file `+added/-removed` stats and inline colored diffs (both Git repositories and non-Git workspaces via rollout logs), plus **`Open`**, **`Stop`**, **`通知 Gemini`**, and direct **`Steer Codex`** thread redirection.
-3. **Deterministic Model & Effort Controls (Not Just Prompt Wishful Thinking)**: Set `policy_mode` (`auto` | `fallback` | `strict`) directly from the **Codex Monitor** Control Deck bar. Choices persist atomically to `~/.codex/worker_defaults.json` (`0600`) and are enforced on the server via `-m` and `-c model_reasoning_effort=...`.
-4. **Universal + Optional `cc-switch` Multi-Relay Support**: Works out of the box with standard OpenAI API keys or ChatGPT CLI login (`~/.codex/config.toml`), and automatically discovers multiple relays/models/reasoning tiers if you use [`cc-switch`](https://github.com/farion1231/cc-switch).
-5. **Single-File MCP App (Zero Runtime Node Dependency)**: The UI is pre-bundled with `@modelcontextprotocol/ext-apps` into a self-contained HTML artifact (`mcp_server/ui/dist/monitor.html`) compliant with Antigravity's `default-src 'none'` CSP. Runtime requires only Python (`uv`).
+3. **Full Transparency (Outer Fleet + Inner Codex Subagents + Per-File Diffs)**: Open **Codex Monitor** in Antigravity's side pane (`aux_pane`) or left sidebar (`global`) to view concurrent **Fleet** cards, expandable child threads dynamically spawned by Codex CLI (`SubAgentActivity` / `spawn_agent`), exact prompt, live timeline, per-file `+added/-removed` stats and inline colored diffs (both Git repositories via `git rev-parse --show-toplevel` and non-Git workspaces via rollout logs), plus **`Open`**, **`Stop`**, **`通知 Gemini`**, and direct **`Steer Codex`** thread redirection.
+4. **Deterministic Model & Effort Controls (1-Click Pills + 3-Mode Policy)**: Switch effort in 1 click via quick pills (`auto`, `low`, `medium`, `high`, `xhigh`, `max`) or fine-tune `policy_mode` (`auto` | `fallback` | `strict`) in **Codex Monitor**. Choices persist atomically to `~/.codex/worker_defaults.json` (`0600`) and are enforced server-side via `-m` and `-c model_reasoning_effort=...`.
+5. **Universal + Optional `cc-switch` Multi-Relay Support**: Works out of the box with standard OpenAI API keys or ChatGPT CLI login (`~/.codex/config.toml`), and automatically discovers multiple relays/models/reasoning tiers if you use [`cc-switch`](https://github.com/farion1231/cc-switch).
+6. **Single-File MCP App (Zero Runtime Node Dependency)**: The UI is pre-bundled with `@modelcontextprotocol/ext-apps` into a self-contained HTML artifact (`mcp_server/ui/dist/monitor.html`) compliant with Antigravity's `default-src 'none'` CSP. Runtime requires only Python (`uv`).
 
 ---
 
@@ -23,20 +23,20 @@ Let **Gemini (Antigravity)** handle architecture, human-facing communication, an
 
 ```mermaid
 flowchart LR
-    U["Developer"] -->|"Task / Plan"| G["Gemini (Antigravity Orchestrator)"]
-    U <-->|"Model & Effort Lock / Stop / Steer"| UI["Codex Monitor (aux_pane MCP App)"]
-    G -->|"Concise Spec + codex_start / codex_run"| S["server.py (MCP Server + Policy Engine)"]
-    UI <-->|"1.5s Polling + Defaults API (app-only)"| S
+    U["Developer"] -->|"Task / Chat"| G["Gemini Coordinator + Flash Supervisors"]
+    U <-->|"1-Click Effort / Fleet / Steer / Stop"| UI["Codex Monitor (aux_pane & global MCP App)"]
+    G -->|"codex_start / codex_reply_start / codex_wait_any / codex_steer"| S["server.py (18 MCP Tools + Policy Engine)"]
+    UI <-->|"1.5s Polling + Defaults & Steer (app-only)"| S
     S -->|"Reads config & defaults"| CFG["~/.codex/ (config.toml, worker_defaults.json, optional cc-switch.db)"]
-    S -->|"Streams JSONL"| R["runner.py -> ~/.codex/worker_jobs/<id>.json & .md"]
-    R -->|"codex exec / resume / review"| C["Codex CLI (read-only / workspace-write / --worktree)"]
+    S -->|"Streams & Rollout Tree"| R["runner.py -> worker_jobs/<id>.json + sessions/**/rollout-*.jsonl"]
+    R -->|"codex exec / resume / review"| C["Codex CLI + Internal spawn_agent Children"]
 ```
 
 ---
 
 ## 3-Mode Model & Reasoning Effort Policy
 
-Different users and tasks have different quota budgets. Instead of hardcoding a single effort level, **Codex Monitor** exposes three explicit server-enforced modes:
+Different users and tasks have different quota budgets. Instead of hardcoding a single effort level, **Codex Monitor** provides **1-click Effort Quick Pills** (`auto`, `low`, `medium`, `high`, `xhigh`, `max` — clicking any fixed effort automatically switches to `strict` so your choice always takes effect) alongside three explicit server-enforced policy modes:
 
 | Mode | Behavior | Best For |
 | :--- | :--- | :--- |
