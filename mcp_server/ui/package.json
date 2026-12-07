@@ -6,7 +6,8 @@
     "build": "node build.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/ext-apps": "^1.0.0"
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "marked": "^18.4.0"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",

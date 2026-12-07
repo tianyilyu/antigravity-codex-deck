@@ -3,7 +3,14 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { Marked, Renderer, type Tokens } from 'marked';
 import { z } from 'zod/v4';
+
+interface CommandMeta {
+  command?: string;
+  output?: string;
+  exit_code?: number | null;
+}
 
 interface FileHunk {
   start_line: number;
@@ -26,12 +33,14 @@ interface FullEvent {
   ts: number;
   kind: string;
   detail: string;
+  meta?: CommandMeta;
 }
 
 interface SubAgentStep {
   ts?: number;
   kind?: string;
   detail?: string;
+  meta?: CommandMeta;
 }
 
 interface SubAgentInfo {
@@ -174,77 +183,110 @@ function fmtTime(ts: number): string {
   }
 }
 
+function stripFileLineAnchor(rawPath: string): { absPath: string; lineSuffix: string } {
+  const clean = rawPath.trim();
+  const hashMatch = clean.match(/^(.+?)(#(L?\d+(?:-L?\d+)?))$/i);
+  if (hashMatch) {
+    return { absPath: hashMatch[1], lineSuffix: hashMatch[2] };
+  }
+  const colonMatch = clean.match(/^(\/.+?)(:\d+(?::\d+)?)$/);
+  if (colonMatch) {
+    return { absPath: colonMatch[1], lineSuffix: colonMatch[2] };
+  }
+  return { absPath: clean, lineSuffix: '' };
+}
+
 function pathToFileUri(absPath: string): string {
-  const encoded = absPath
+  const { absPath: cleanPath } = stripFileLineAnchor(absPath);
+  const encoded = cleanPath
     .split('/')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
   return `file://${encoded.startsWith('/') ? encoded : `/${encoded}`}`;
 }
 
-function renderInlineMd(escapedLine: string): string {
-  return escapedLine
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+function clipChars(text: string, maxChars: number): string {
+  const cps = Array.from(text);
+  if (cps.length <= maxChars) return text;
+  return `${cps.slice(0, Math.max(1, maxChars - 3)).join('')}...`;
 }
 
-function renderMarkdown(raw: string): string {
+function normalizeUnclosedFences(raw: string): string {
+  let openFence: '```' | '~~~' | null = null;
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('```')) {
+      openFence = openFence === '```' ? null : openFence === null ? '```' : openFence;
+    } else if (trimmed.startsWith('~~~')) {
+      openFence = openFence === '~~~' ? null : openFence === null ? '~~~' : openFence;
+    }
+  }
+  return openFence ? `${raw}\n${openFence}` : raw;
+}
+
+function parseLocalFileHref(
+  rawHref: string | null | undefined,
+  baseCwd?: string,
+): { absPath: string; lineSuffix: string; displayHref: string } | null {
+  const href = (rawHref || '').trim();
+  if (!href) return null;
+  if (href.startsWith('file://')) {
+    try {
+      const url = new URL(href);
+      const decodedPath = decodeURIComponent(url.pathname);
+      const anchor = url.hash ? url.hash : '';
+      return { absPath: decodedPath, lineSuffix: anchor, displayHref: `${decodedPath}${anchor}` };
+    } catch {
+      return null;
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) || href.startsWith('#')) {
+    return null;
+  }
+  const { absPath, lineSuffix } = stripFileLineAnchor(href);
+  if (absPath.startsWith('/')) {
+    return { absPath, lineSuffix, displayHref: href };
+  }
+  if (baseCwd && (absPath.startsWith('./') || /^[\w.-]+\/[\w./-]+$/.test(absPath) || /\.[a-zA-Z0-9]{1,8}$/.test(absPath))) {
+    const cleanRel = absPath.replace(/^\.\//, '');
+    const resolved = `${baseCwd.replace(/\/+$/, '')}/${cleanRel}`;
+    return { absPath: resolved, lineSuffix, displayHref: resolved + lineSuffix };
+  }
+  return null;
+}
+
+function renderMarkdown(raw: string, baseCwd?: string): string {
   const text = (raw || '').trim();
   if (!text) return '';
-  const blocks = text.split(/```/);
-  const out: string[] = [];
+  const normalized = normalizeUnclosedFences(text);
+  const renderer = new Renderer();
+  const baseTable = renderer.table.bind(renderer);
 
-  for (let i = 0; i < blocks.length; i++) {
-    if (i % 2 === 1) {
-      const codeLines = blocks[i].split('\n');
-      if (codeLines.length > 1 && /^[a-zA-Z0-9_-]{1,20}$/.test(codeLines[0].trim())) {
-        codeLines.shift();
-      }
-      out.push(`<pre>${esc(codeLines.join('\n').trim())}</pre>`);
-      continue;
+  renderer.html = ({ text: htmlText }: Tokens.HTML | Tokens.Tag) => esc(htmlText);
+  renderer.table = (token: Tokens.Table) => `<div class="md-table-wrap">${baseTable(token)}</div>`;
+  renderer.image = ({ href, text: alt }: Tokens.Image) =>
+    `<span class="md-img-alt">[image: ${esc(alt || href)}]</span>`;
+  renderer.link = function (this: Renderer, { href, title, tokens }: Tokens.Link): string {
+    const labelHtml = this.parser.parseInline(tokens);
+    const local = parseLocalFileHref(href, baseCwd);
+    if (local) {
+      const lineBadge = local.lineSuffix ? `<span class="md-file-line">${esc(local.lineSuffix)}</span>` : '';
+      return `<button type="button" class="md-file-pill btn-open-file" data-abs="${esc(local.absPath)}" title="${esc(local.displayHref)}"><span aria-hidden="true">📄</span><span class="md-file-label">${labelHtml}</span>${lineBadge}</button>`;
     }
+    const cleanHref = (href || '').trim();
+    if (/^(?:https?:|mailto:)/i.test(cleanHref)) {
+      const safeTitle = title ? ` title="${esc(title)}"` : ` title="${esc(cleanHref)}"`;
+      return `<a class="md-ext-link" href="${esc(cleanHref)}" data-ext-href="${esc(cleanHref)}"${safeTitle} target="_blank" rel="noopener noreferrer">${labelHtml}</a>`;
+    }
+    return `<span>${labelHtml}</span>`;
+  };
 
-    const lines = blocks[i].split('\n');
-    let inList = false;
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) {
-        if (inList) {
-          out.push('</ul>');
-          inList = false;
-        }
-        continue;
-      }
-      const escaped = renderInlineMd(esc(line));
-      if (line.startsWith('### ')) {
-        if (inList) {
-          out.push('</ul>');
-          inList = false;
-        }
-        out.push(`<h4>${renderInlineMd(esc(line.slice(4)))}</h4>`);
-      } else if (line.startsWith('## ') || line.startsWith('# ')) {
-        if (inList) {
-          out.push('</ul>');
-          inList = false;
-        }
-        out.push(`<h3>${renderInlineMd(esc(line.replace(/^#{1,3}\s+/, '')))}</h3>`);
-      } else if (line.startsWith('- ') || line.startsWith('* ')) {
-        if (!inList) {
-          out.push('<ul>');
-          inList = true;
-        }
-        out.push(`<li>${renderInlineMd(esc(line.slice(2)))}</li>`);
-      } else {
-        if (inList) {
-          out.push('</ul>');
-          inList = false;
-        }
-        out.push(`<p>${escaped}</p>`);
-      }
-    }
-    if (inList) out.push('</ul>');
-  }
-  return out.join('');
+  const md = new Marked({
+    gfm: true,
+    breaks: false,
+    renderer,
+  });
+  return String(md.parse(normalized));
 }
 
 function renderColoredDiff(patch: string): string {
@@ -261,35 +303,110 @@ function renderColoredDiff(patch: string): string {
     .join('');
 }
 
-function cleanShellCmd(raw: string): string {
-  const firstLine = raw.split('\n')[0].replace(/^\$\s*/, '').trim();
-  const zshMatch = firstLine.match(/^\/bin\/(?:z|ba)?sh\s+-lc\s+['"](.+?)['"](\s+\(exit=\d+\))?$/);
-  return zshMatch ? `${zshMatch[1]}${zshMatch[2] || ''}` : firstLine;
+function unwrapShellWrapper(rawCmd: string): string {
+  let cmd = rawCmd.trim();
+  for (let i = 0; i < 2; i++) {
+    const m = cmd.match(/^\/bin\/(?:z|ba)?sh\s+-lc\s+([\s\S]+)$/);
+    if (!m) break;
+    let inner = m[1].trim();
+    if (inner.length >= 2 && ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'")))) {
+      const quote = inner[0];
+      inner = inner.slice(1, -1);
+      if (quote === '"') {
+        inner = inner.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+      } else {
+        inner = inner.replace(/'\\''/g, "'");
+      }
+    }
+    cmd = inner.trim();
+  }
+  return cmd;
 }
 
-function humanizeStep(ev: FullEvent): { badge: string; title: string; isMarkdown: boolean } {
+interface ParsedShellCommand {
+  command: string;
+  output: string;
+  exitCode: number | null;
+}
+
+function parseShellCommand(raw: string, meta?: CommandMeta): ParsedShellCommand {
+  if (meta && typeof meta.command === 'string' && meta.command.trim()) {
+    return {
+      command: unwrapShellWrapper(meta.command),
+      output: (meta.output || '').trim(),
+      exitCode: typeof meta.exit_code === 'number' ? meta.exit_code : null,
+    };
+  }
+  const text = (raw || '').trim();
+  const lines = text.split('\n');
+  let first = (lines[0] || '').replace(/^\$\s*/, '').trim();
+  let exitCode: number | null = null;
+  const exitMatch = first.match(/^(.*?)\s+\(exit=(-?\d+)\)$/);
+  if (exitMatch) {
+    first = exitMatch[1].trim();
+    const parsed = Number.parseInt(exitMatch[2], 10);
+    if (!Number.isNaN(parsed)) exitCode = parsed;
+  }
+  const output = lines.slice(1).join('\n').trim();
+  return {
+    command: unwrapShellWrapper(first),
+    output,
+    exitCode,
+  };
+}
+
+function cleanShellCmd(raw: string, meta?: CommandMeta): string {
+  const parsed = parseShellCommand(raw, meta);
+  const singleLine = parsed.command.replace(/\s+/g, ' ').trim();
+  const suffix = parsed.exitCode !== null ? ` (exit=${parsed.exitCode})` : '';
+  return `${singleLine}${suffix}`;
+}
+
+function renderCommandCard(raw: string, meta?: CommandMeta): string {
+  const parsed = parseShellCommand(raw, meta);
+  const exitHtml =
+    parsed.exitCode !== null
+      ? `<span class="cmd-exit ${parsed.exitCode === 0 ? 'cmd-exit-ok' : 'cmd-exit-err'}">exit ${parsed.exitCode}</span>`
+      : '';
+  const outputHtml = parsed.output ? `<pre class="cmd-output">${esc(parsed.output)}</pre>` : '';
+  return `
+    <div class="cmd-card">
+      <div class="cmd-head">
+        <code class="cmd-line">${esc(parsed.command || '(empty command)')}</code>
+        ${exitHtml}
+      </div>
+      ${outputHtml}
+    </div>
+  `;
+}
+
+function humanizeStep(ev: FullEvent): { badge: string; title: string; isMarkdown: boolean; isCommand: boolean } {
   if (ev.kind === 'reasoning') {
     const first = ev.detail.replace(/\*\*/g, '').split('\n')[0].trim();
-    return { badge: '思考', title: first || '推理分析', isMarkdown: true };
+    return { badge: '思考', title: clipChars(first || '推理分析', 72), isMarkdown: true, isCommand: false };
   }
   if (ev.kind === 'agent_message') {
     const first = ev.detail.replace(/[#*`]/g, '').split('\n')[0].trim();
-    return { badge: '结论', title: first || '阶段输出', isMarkdown: true };
+    return { badge: '结论', title: clipChars(first || '阶段输出', 72), isMarkdown: true, isCommand: false };
   }
   if (ev.kind.startsWith('command.')) {
-    const cmd = cleanShellCmd(ev.detail);
-    const shortCmd = cmd.length > 68 ? `${cmd.slice(0, 65)}...` : cmd;
-    return { badge: ev.kind === 'command.started' ? '执行中' : '命令', title: shortCmd, isMarkdown: false };
+    const cmd = cleanShellCmd(ev.detail, ev.meta);
+    return {
+      badge: ev.kind === 'command.started' ? '执行中' : '命令',
+      title: clipChars(cmd, 72),
+      isMarkdown: false,
+      isCommand: true,
+    };
   }
   if (ev.kind.startsWith('file.')) {
-    return { badge: '文件', title: ev.detail.split('\n')[0].trim() || '文件变更', isMarkdown: false };
+    return { badge: '文件', title: clipChars(ev.detail.split('\n')[0].trim() || '文件变更', 72), isMarkdown: false, isCommand: false };
   }
   if (ev.kind === 'error') {
-    return { badge: '错误', title: ev.detail.split('\n')[0].trim(), isMarkdown: false };
+    return { badge: '错误', title: clipChars(ev.detail.split('\n')[0].trim(), 72), isMarkdown: false, isCommand: false };
   }
-  if (ev.kind === 'thread.started') return { badge: '会话', title: ev.detail, isMarkdown: false };
-  if (ev.kind === 'turn.completed') return { badge: '完成', title: ev.detail, isMarkdown: false };
-  return { badge: ev.kind, title: ev.detail.split('\n')[0].trim(), isMarkdown: false };
+  if (ev.kind === 'thread.started') return { badge: '会话', title: ev.detail, isMarkdown: false, isCommand: false };
+  if (ev.kind === 'turn.completed') return { badge: '完成', title: ev.detail, isMarkdown: false, isCommand: false };
+  return { badge: ev.kind, title: clipChars(ev.detail.split('\n')[0].trim(), 72), isMarkdown: false, isCommand: false };
 }
 
 function activeCwdFilter(): string | undefined {
@@ -331,7 +448,14 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
 function filterEvents(events: FullEvent[]): FullEvent[] {
   const ordered = [...events].reverse();
   if (filterMode === 'reasoning') return ordered.filter((e) => e.kind === 'reasoning' || e.kind === 'agent_message');
-  if (filterMode === 'errors') return ordered.filter((e) => e.kind === 'error' || e.detail.includes('(exit=1)'));
+  if (filterMode === 'errors') {
+    return ordered.filter(
+      (e) =>
+        e.kind === 'error' ||
+        (typeof e.meta?.exit_code === 'number' && e.meta.exit_code !== 0) ||
+        /\(exit=-?[1-9]\d*\)/.test(e.detail),
+    );
+  }
   if (filterMode === 'key') {
     return ordered.filter(
       (e) =>
@@ -727,6 +851,28 @@ function renderFleetStrip(jobs: JobSummary[], selectedJobId: string | null | und
   `;
 }
 
+function renderSubagentStepRow(st: SubAgentStep, baseCwd?: string): string {
+  const kind = st.kind || 'step';
+  const detail = st.detail || '';
+  if (kind.startsWith('command.')) {
+    return `
+      <div class="subagent-step-row">
+        <span class="subagent-step-kind">[${esc(kind)}]</span>
+        <code>${esc(clipChars(cleanShellCmd(detail, st.meta), 160))}</code>
+      </div>
+    `;
+  }
+  if (kind === 'reasoning' || kind === 'agent_message') {
+    return `
+      <div class="subagent-step-row subagent-step-md">
+        <span class="subagent-step-kind">[${esc(kind === 'reasoning' ? '思考' : '阶段输出')}]</span>
+        <div class="md-box subagent-md-inline">${renderMarkdown(detail, baseCwd)}</div>
+      </div>
+    `;
+  }
+  return `<div class="subagent-step-row"><span class="subagent-step-kind">[${esc(kind)}]</span> ${esc(clipChars(detail, 180))}</div>`;
+}
+
 function renderSubagentsCard(job: JobDetail): string {
   const subs = job.subagents || [];
   if (!subs.length) return '';
@@ -735,9 +881,7 @@ function renderSubagentsCard(job: JobDetail): string {
       const key = `${job.job_id}:${sa.thread_id}`;
       const isOpen = expandedSubagents.has(key) ? 'open' : '';
       const label = sa.task_name || sa.thread_id.slice(0, 8);
-      const stepsHtml = (sa.recent_steps || [])
-        .map((st) => `<div class="subagent-step-row"><strong>[${esc(st.kind || 'step')}]</strong> ${esc(cleanShellCmd(st.detail || ''))}</div>`)
-        .join('');
+      const stepsHtml = (sa.recent_steps || []).map((st) => renderSubagentStepRow(st, job.cwd)).join('');
       return `
         <details class="step subagent-step" data-subagent-key="${esc(key)}" ${isOpen}>
           <summary>
@@ -748,7 +892,7 @@ function renderSubagentsCard(job: JobDetail): string {
             </span>
             <span class="step-time">${esc(sa.step_count ?? 0)} 步</span>
           </summary>
-          ${sa.summary ? `<div class="md-box" style="margin-top:6px;">${renderMarkdown(sa.summary)}</div>` : ''}
+          ${sa.summary ? `<div class="md-box" style="margin-top:6px;">${renderMarkdown(sa.summary, job.cwd)}</div>` : ''}
           ${stepsHtml ? `<div class="subagent-steps">${stepsHtml}</div>` : ''}
         </details>
       `;
@@ -941,8 +1085,10 @@ function render(force = false): void {
           const defaultOpen = ev.kind === 'agent_message' || ev.kind === 'error';
           const isOpen = expandedSteps.has(key) || (defaultOpen && ev.step === visibleEvents[0].step) ? 'open' : '';
           const bodyHtml = info.isMarkdown
-            ? `<div class="md-box" style="margin-top:6px;">${renderMarkdown(ev.detail)}</div>`
-            : `<pre class="step-body">${esc(ev.detail)}</pre>`;
+            ? `<div class="md-box" style="margin-top:6px;">${renderMarkdown(ev.detail, job.cwd)}</div>`
+            : info.isCommand
+              ? renderCommandCard(ev.detail, ev.meta)
+              : `<pre class="step-body">${esc(ev.detail)}</pre>`;
           return `
             <details class="step" data-step-key="${esc(key)}" ${isOpen}>
               <summary>
@@ -1058,7 +1204,7 @@ function render(force = false): void {
                 <span class="card-title-main">发给 Codex 的任务指令（Prompt）</span>
                 <span class="cwd-pill">${esc(job.directive_note ? '已附带去废话系统约束' : '')}</span>
               </div>
-              <div class="md-box">${renderMarkdown(job.task_preview)}</div>
+              <div class="md-box">${renderMarkdown(job.task_preview, job.cwd)}</div>
               ${
                 job.directive_note
                   ? `<details class="step" style="margin-top:6px;"><summary><span class="step-head"><span class="step-kind">系统约束</span><span class="step-title">查看附加的去防御性执行规则</span></span></summary><pre class="step-body">${esc(job.directive_note)}</pre></details>`
@@ -1070,7 +1216,7 @@ function render(force = false): void {
 
       ${
         job.summary
-          ? `<div class="card"><div class="card-title"><span class="card-title-main">最终回报</span></div><div class="md-box">${renderMarkdown(job.summary)}</div></div>`
+          ? `<div class="card"><div class="card-title"><span class="card-title-main">最终回报</span></div><div class="md-box">${renderMarkdown(job.summary, job.cwd)}</div></div>`
           : ''
       }
 
@@ -1221,6 +1367,16 @@ function render(force = false): void {
     btn.addEventListener('click', () => {
       const abs = btn.dataset.abs;
       if (abs) void openWorkspaceFile(abs);
+    });
+  });
+  document.querySelectorAll<HTMLAnchorElement>('.md-ext-link').forEach((link) => {
+    link.addEventListener('click', (e) => {
+      const href = link.dataset.extHref || link.getAttribute('href');
+      if (!href) return;
+      if (app.getHostCapabilities()?.openLinks) {
+        e.preventDefault();
+        void app.openLink({ url: href });
+      }
     });
   });
   document.querySelectorAll<HTMLDetailsElement>('details.step').forEach((el) => {

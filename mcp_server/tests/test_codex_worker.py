@@ -1243,6 +1243,64 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.structured_content["session_action"]["deleted"], 1)
         self.assertIn("session_stats", result.structured_content)
 
+    def test_v22_markdown_truncation_reasoning_command_meta_and_subagent_summary(self) -> None:
+        raw_md = "Intro paragraph\n\n```python\nx = 1\ny = 2\n```\nAfter code"
+        closed = runner._truncate_markdown("```python\n" + ("a = 1\n" * 40), limit=45)
+        self.assertEqual(sum(1 for ln in closed.splitlines() if ln.lstrip().startswith("```")) % 2, 0)
+        self.assertTrue(closed.endswith("\n..."))
+        self.assertEqual(runner._truncate_markdown(raw_md, limit=200), raw_md)
+
+        norm_reason = runner._normalize_rollout_item(
+            {"type": "Reasoning", "summary_text": ["**Step 1**", "**Step 2**"]}
+        )
+        self.assertEqual(norm_reason, {"type": "reasoning", "text": "**Step 1**\n\n**Step 2**"})
+
+        cmd_event = {
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "command": '/bin/zsh -lc "pytest -q"',
+                "aggregated_output": "3 passed",
+                "exit_code": 0,
+            },
+        }
+        cmd_meta = runner._extract_command_meta(cmd_event)
+        self.assertEqual(cmd_meta, {"command": '/bin/zsh -lc "pytest -q"', "output": "3 passed", "exit_code": 0})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp)
+            rollout_file = sessions / "rollout-019b1111-2222-3333-4444-555566667777.jsonl"
+            lines = [
+                {
+                    "type": "event_msg",
+                    "timestamp": "2026-12-07T00:00:01Z",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {
+                            "type": "AgentMessage",
+                            "content": [{"text": "## Final Result\n\n- Line A\n- Line B"}],
+                        },
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "timestamp": "2026-12-07T00:00:02Z",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {
+                            "type": "CommandExecution",
+                            "command": "/bin/zsh -lc 'echo ok'",
+                            "aggregated_output": "ok",
+                            "exit_code": 0,
+                        },
+                    },
+                },
+            ]
+            rollout_file.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+            steps, summary, _ = runner._rollout_steps("019b1111-2222-3333-4444-555566667777", sessions)
+            self.assertIn("\n- Line A\n- Line B", summary)
+            self.assertEqual(steps[1]["meta"]["exit_code"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,6 +82,44 @@ def _truncate(text: str, limit: int = 240, single_line: bool = True) -> str:
     return clean if len(clean) <= limit else f"{clean[: limit - 3]}..."
 
 
+def _truncate_markdown(text: str, limit: int = MAX_DETAIL_CHARS) -> str:
+    """Truncate multi-line Markdown on line boundaries while keeping fenced code balanced."""
+    clean = text.strip()
+    if len(clean) <= limit:
+        return clean
+    cutoff = max(1, limit - 8)
+    head = clean[:cutoff]
+    last_nl = head.rfind("\n")
+    if last_nl >= int(cutoff * 0.6):
+        head = head[:last_nl]
+    head = head.rstrip()
+    fence_count = sum(1 for ln in head.splitlines() if ln.lstrip().startswith("```"))
+    if fence_count % 2 == 1:
+        return f"{head}\n```\n..."
+    return f"{head}\n..."
+
+
+def _extract_command_meta(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract structured shell command fields when available."""
+    etype = event.get("type")
+    if etype not in ("item.started", "item.completed"):
+        return None
+    item = event.get("item") or {}
+    if item.get("type") not in ("command_execution", "local_shell_call"):
+        return None
+    cmd = str(item.get("command") or item.get("command_line") or "").strip()
+    output = str(item.get("aggregated_output") or item.get("output") or "").strip()
+    exit_code = item.get("exit_code")
+    out_budget = max(512, MAX_DETAIL_CHARS - min(len(cmd), 1024) - 64)
+    if len(output) > out_budget:
+        output = f"...(truncated)\n{output[-(out_budget - 16) :]}"
+    return {
+        "command": cmd,
+        "output": output,
+        "exit_code": exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
+    }
+
+
 def _extract_event_details(event: dict[str, Any]) -> tuple[str, str, str] | None:
     """Return `(kind, short_summary, full_detail)` for a Codex JSONL event, or `None`."""
     etype = event.get("type")
@@ -100,7 +138,7 @@ def _extract_event_details(event: dict[str, Any]) -> tuple[str, str, str] | None
     if etype == "error":
         msg = (event.get("message") or "").strip()
         if msg and not is_deprecation_noise(msg):
-            return ("error", _truncate(msg), _truncate(msg, MAX_DETAIL_CHARS, single_line=False))
+            return ("error", _truncate(msg), _truncate_markdown(msg, MAX_DETAIL_CHARS))
         return None
     if etype in ("item.started", "item.completed"):
         item = event.get("item") or {}
@@ -110,11 +148,11 @@ def _extract_event_details(event: dict[str, Any]) -> tuple[str, str, str] | None
             text = (item.get("text") or "").strip()
             if not text:
                 return None
-            return ("agent_message", _truncate(text), _truncate(text, MAX_DETAIL_CHARS, single_line=False))
+            return ("agent_message", _truncate(text), _truncate_markdown(text, MAX_DETAIL_CHARS))
         if itype == "error":
             msg = (item.get("message") or "").strip()
             if msg and not is_deprecation_noise(msg):
-                return ("error", _truncate(msg), _truncate(msg, MAX_DETAIL_CHARS, single_line=False))
+                return ("error", _truncate(msg), _truncate_markdown(msg, MAX_DETAIL_CHARS))
             return None
         if itype in ("command_execution", "local_shell_call"):
             cmd = str(item.get("command") or item.get("command_line") or "").strip()
@@ -149,7 +187,7 @@ def _extract_event_details(event: dict[str, Any]) -> tuple[str, str, str] | None
         if itype == "reasoning":
             text = (item.get("text") or item.get("summary") or "").strip()
             short = _truncate(text or "reasoning step")
-            full = _truncate(text or "reasoning step", MAX_DETAIL_CHARS, single_line=False)
+            full = _truncate_markdown(text or "reasoning step", MAX_DETAIL_CHARS)
             return ("reasoning", short, full)
         fallback = str(item.get("name") or item.get("id") or itype)
         return (f"{itype}.{phase}", _truncate(fallback), _truncate(json.dumps(item, ensure_ascii=False), MAX_DETAIL_CHARS, single_line=False))
@@ -828,8 +866,8 @@ def _normalize_rollout_item(raw_item: Any) -> dict[str, Any] | None:
         ]
         return {"type": "agent_message", "text": "\n".join(chunks).strip()}
     if itype == "Reasoning":
-        parts = [s for s in (raw_item.get("summary_text") or []) if isinstance(s, str)]
-        text = " ".join(parts).strip() or str(raw_item.get("text") or "").strip()
+        parts = [s.strip() for s in (raw_item.get("summary_text") or []) if isinstance(s, str) and s.strip()]
+        text = "\n\n".join(parts) or str(raw_item.get("text") or "").strip()
         return {"type": "reasoning", "text": text}
     if itype == "CommandExecution":
         cmd = raw_item.get("command")
@@ -891,11 +929,21 @@ def _rollout_steps(thread_id: str, sessions_dir: Path) -> tuple[list[dict[str, A
                     extracted = _extract_event_details(event)
                     if extracted is None:
                         continue
-                    kind, detail, _ = extracted
+                    kind, detail, full_detail = extracted
+                    cmd_meta = _extract_command_meta(event)
                     ts = obj.get("timestamp") or obj.get("ts") or ""
-                    steps.append({"ts": ts, "kind": kind, "detail": _truncate(detail, 240)})
+                    step_entry: dict[str, Any] = {
+                        "ts": ts,
+                        "kind": kind,
+                        "detail": _truncate_markdown(full_detail, 600)
+                        if kind in ("reasoning", "agent_message")
+                        else _truncate(detail, 240),
+                    }
+                    if cmd_meta is not None:
+                        step_entry["meta"] = cmd_meta
+                    steps.append(step_entry)
                     if kind == "agent_message":
-                        summary = detail
+                        summary = full_detail
         except OSError:
             continue
     return steps, summary, status
@@ -944,7 +992,7 @@ def _attach_rollout_subagents(job: dict[str, Any], sessions_dir: Path | None = N
                     "model": activity.get("model"),
                     "reasoning_effort": activity.get("reasoning_effort") or activity.get("effort"),
                     "step_count": len(steps),
-                    "summary": _truncate(summary, 500) if summary else "",
+                    "summary": _truncate_markdown(summary, 1600) if summary else "",
                     "recent_steps": steps[-15:],
                 }
             )
@@ -1182,7 +1230,13 @@ async def _stream_codex_process(
                 if len(job["recent_events"]) > MAX_RECENT_EVENTS:
                     job["recent_events"] = job["recent_events"][-MAX_RECENT_EVENTS:]
                 job["full_events"].append(
-                    {"step": step_count, "ts": ts, "kind": kind, "detail": full_detail}
+                    {
+                        "step": step_count,
+                        "ts": ts,
+                        "kind": kind,
+                        "detail": full_detail,
+                        **({"meta": cmd_meta} if (cmd_meta := _extract_command_meta(event)) is not None else {}),
+                    }
                 )
                 if len(job["full_events"]) > MAX_FULL_EVENTS:
                     job["full_events"] = job["full_events"][-MAX_FULL_EVENTS:]
