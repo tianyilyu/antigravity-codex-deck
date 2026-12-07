@@ -115,6 +115,7 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         runner._SUMMARY_CACHE.clear()
         runner._ROLLOUT_THREAD_CACHE.clear()
         runner._ROLLOUT_STEPS_CACHE.clear()
+        runner._CANONICAL_WS_CACHE.clear()
         server._CAPABILITIES_CACHE["key"] = None
         server._CAPABILITIES_CACHE["payload"] = None
 
@@ -1371,6 +1372,48 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         inherited = runner.lookup_thread_conversation("thread_conv_a_123")
         self.assertEqual(inherited["conversation_id"], "conv-a")
         self.assertEqual(inherited["root_conversation_id"], "conv-a")
+
+    def test_v24_native_images_validation_and_worktree_workspace_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo_alpha"
+            (repo / ".git" / "worktrees" / "w1").mkdir(parents=True)
+            wt_dir = root / ".codex" / "worktrees" / "w1" / "repo_alpha"
+            wt_dir.mkdir(parents=True)
+            (wt_dir / ".git").write_text(f"gitdir: {repo / '.git' / 'worktrees' / 'w1'}\n", encoding="utf-8")
+
+            img = repo / "shot.png"
+            img.write_bytes(b"png")
+            bad = repo / "notes.txt"
+            bad.write_text("txt", encoding="utf-8")
+
+            validated = server._validate_images(["shot.png", str(img)], repo)
+            self.assertEqual(validated, [str(img.resolve())])
+            with self.assertRaises(ValueError):
+                server._validate_images(["missing.png"], repo)
+            with self.assertRaises(ValueError):
+                server._validate_images([str(bad)], repo)
+
+            exec_args = server._build_exec_args(repo, "read-only", "high", "gpt-x", False, images=validated)
+            self.assertIn(f"--image={img.resolve()}", exec_args)
+            self.assertLess(exec_args.index(f"--image={img.resolve()}"), exec_args.index("-"))
+
+            res_args, _ = server._build_resume_command("tid_1", "hi", "read-only", None, None, images=validated)
+            self.assertIn(f"--image={img.resolve()}", res_args)
+            self.assertLess(res_args.index(f"--image={img.resolve()}"), res_args.index("tid_1"))
+
+            j_main = self._create_job(title="Main repo", cwd=str(repo))
+            j_wt = self._create_job(title="Worktree repo", cwd=str(wt_dir))
+            pruned_wt = root / ".codex" / "worktrees" / "dead" / "repo_alpha"
+            j_pruned = self._create_job(title="Pruned worktree", cwd=str(pruned_wt))
+            runner._persist_job(j_main)
+            runner._persist_job(j_wt)
+            runner._persist_job(j_pruned)
+
+            snap = runner.get_monitor_snapshot(scope="workspace", cwd_filter=str(repo))
+            self.assertEqual(len(snap["workspaces"]), 1)
+            self.assertEqual(Path(snap["workspaces"][0]).resolve(), repo.resolve())
+            self.assertEqual({j["job_id"] for j in snap["jobs"]}, {j_main["job_id"], j_wt["job_id"], j_pruned["job_id"]})
 
     def test_v23_memory_eviction_lru_caps_orphan_flag_and_concurrency_limit(self) -> None:
         now = 1700000000.0

@@ -52,6 +52,7 @@ Antigravity renders MCP Tool Call arguments as raw JSON. To keep the main chat r
 1. **Present the plan in clean Markdown first** in your normal assistant message (or write a concise spec file in the workspace/scratch directory when the spec is long).
 2. **Keep the MCP `prompt` argument concise**: pass clear scope, target files (or spec file path), and exact verification command(s) instead of dumping a multi-thousand-character escaped essay into the tool call argument.
 3. **Preserve Per-Conversation & Workspace Isolation in Codex Monitor**: When your system context exposes a `Conversation ID` (including inside spawned subagents), pass it as `conversation_id` (and `root_conversation_id` if operating under a parent chat) to `codex_start`, `codex_run`, `codex_reply_start`, `codex_review`, and `codex_monitor` so each Antigravity conversation opens its own isolated Codex timeline automatically. When calling `codex_monitor`, also pass `cwd_filter` pointing to the specific project/repo directory you are working in (important when a parent folder contains multiple repositories).
+4. **Native Multimodal Images (`images`)**: Whenever UI screenshots, diagrams, rendered figures, or chart images need to be inspected by Codex, pass their local file paths via `images=[...]` on `codex_start`, `codex_run`, `codex_reply`, or `codex_reply_start` (routed natively to `codex exec --image=...`) instead of converting images to Base64 in the prompt.
 
 ## 4. Adaptive Orchestration: Non-Blocking Multi-Agent Fleet + Live `Codex Monitor`
 

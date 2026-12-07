@@ -11,8 +11,8 @@
 1. **彻底摆脱 GPT“不是……而是……”防御性废话与长篇套话**：人类只与 Gemini 用自然语言对齐方案；Codex 退居后台沙箱以确定性工程师指令运行，只负责改代码、跑测试、修报错，并返回精简事实摘要。
 2. **非阻塞多代理 Fleet + 突破 3 分钟 MCP 超时**：`codex_start` 与异步续跑 `codex_reply_start` 均支持**不限时后台执行**（默认 `timeout_sec=0`），并配合 `codex_wait_any` 与 Antigravity 原生 `invoke_subagent` 异步托管，让主对话始终保持可打断、可随时增派的状态。
 3. **对话级隔离与全链路透明监控（外层 Fleet + 内层动态子代理 + 原生排版 + 行级 Diff）**：打开右侧边栏或左侧全局视图中的 **Codex Monitor**，可直接使用：
-   * **三段式视图隔离（`本对话` / `本工作区` / `全部`）**：从具体对话内打开时自动锁定展示当前对话及其子代理派发的任务（同时支持 `antigravity.google/*` `_meta` 探测与显式 `conversation_id` 透传），从左侧全局入口打开默认显示全部视图；
-   * 多路并发 **Fleet 协作总览卡片**与 Codex 内部 `spawn_agent` 动态派生的**子代理树状轨迹**；
+   * **三段式视图隔离（`本对话` / `本工作区` / `全部`）**：从具体对话内打开时自动锁定展示当前对话及其子代理派发的任务（支持 `antigravity.google/*` `_meta` 探测与显式 `conversation_id` 透传）；`本工作区` 通过 MCP `list_roots()` 与 `.git` worktree 主仓折叠将同一项目的临时 worktree 与主仓库并入单一不重名的项目视图；
+   * 多路并发 **Fleet 协作总览卡片**与 Codex 内部 `spawn_agent` 动态派生的**子代理树状轨迹**，以及 `codex_start` / `codex_run` / `codex_reply*` 原生多模态图片直传（`images=[...]` -> `--image=...`，无需手转 Base64）；
    * **原生级 Markdown 与命令行分层渲染**：完整支持 GFM 表格滚动、有序列表与代码块，本地文件链接自动渲染为可点击 **`📄 文件胶囊`**（自动剥离 `#L` 行号防二次编码），Shell 命令自动解包 `-lc` 壳并拆分命令行与退出码徽章；
    * **Git 与非 Git 目录均支持的行级 Diff**、一键 **`Open` / `Stop` / `纠偏`** 与可折叠 **历史与会话管理抽屉**（支持 `★` 置顶保护、改名、归档、安全删除与自动保留策略）。
 4. **控制栏硬锁定 + 长时运行内存与生命周期加固**：顶部一键强度按钮（`auto` | `low` | `medium` | `high` | `xhigh` | `max`）与三模式服务端策略持久化于 `~/.codex/worker_defaults.json`（`0600`）；后台支持已完成任务内存淘汰、摘要与 rollout LRU 缓存、配置热变更感知缓存、前端 `app.onteardown` 轮询销毁、旧进程孤儿态识别与并发任务数保护（`CODEX_WORKER_MAX_CONCURRENT_JOBS`）。
@@ -79,8 +79,8 @@ cd antigravity-codex-deck
 | 工具 | 作用 |
 | :--- | :--- |
 | `codex_capabilities` | 探测当前 `config.toml`、模型列表、`available_efforts`、`worker_defaults`、可选 `cc-switch` 线路与 `/v1/models`。 |
-| `codex_start` | 后台异步启动 Codex（默认 `timeout_sec=0` 不限时，支持 `title`、`batch_id`、`role`、`worktree=True`、`conversation_id`），立即返回 `job_id`。 |
-| `codex_reply_start` | 基于既有 `thread_id` 后台异步续跑多轮对话（默认 `timeout_sec=0`，自动继承 `conversation_id`、`batch_id`、`role`、`parent_job_id`）。 |
+| `codex_start` | 后台异步启动 Codex（默认 `timeout_sec=0` 不限时，支持 `title`、`batch_id`、`role`、`worktree=True`、原生传图 `images=[...]`、`conversation_id`），立即返回 `job_id`。 |
+| `codex_reply_start` | 基于既有 `thread_id` 后台异步续跑多轮对话（默认 `timeout_sec=0`，支持原生传图 `images=[...]` 并自动继承 `conversation_id`、`batch_id`、`role`、`parent_job_id`）。 |
 | `codex_wait` / `codex_wait_any` | 事件驱动等待单个任务完成（`codex_wait`）或并发 Fleet 批次中任一/全部任务完成（`codex_wait_any`）。 |
 | `codex_steer` | 安全中止运行中的任务（或接续已完成任务）并沿原 `thread_id` 注入纠偏指令，自动关联 `parent_job_id`。 |
 | `codex_status` | 按 `job_id` 查询精简实时进度、`changed_files` 与最终总结。 |

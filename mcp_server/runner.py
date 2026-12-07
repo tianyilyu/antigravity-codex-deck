@@ -83,6 +83,64 @@ _ROLLOUT_STEPS_CACHE: OrderedDict[
 _RETENTION_MODES = {"keep_all", "auto_archive", "auto_prune"}
 
 
+_WORKTREE_RE = re.compile(r"^.+[/\\]\.codex[/\\]worktrees[/\\][^/\\]+[/\\]([^/\\]+)$")
+_CANONICAL_WS_CACHE: OrderedDict[str, str] = OrderedDict()
+
+
+def _resolve_canonical_workspace(cwd_str: str) -> str:
+    """Collapse a Git worktree checkout back to its main repository root when detectable."""
+    norm = str(Path(cwd_str).expanduser().resolve())
+    cached = _CANONICAL_WS_CACHE.get(norm)
+    if cached is not None:
+        _CANONICAL_WS_CACHE.move_to_end(norm)
+        return cached
+    resolved = norm
+    dot_git = Path(norm) / ".git"
+    if dot_git.is_file():
+        with contextlib.suppress(OSError, IndexError):
+            lines = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()
+            first = lines[0].strip() if lines else ""
+            if first.startswith("gitdir:"):
+                gitdir_raw = first[7:].strip()
+                gitdir_path = Path(gitdir_raw) if Path(gitdir_raw).is_absolute() else (Path(norm) / gitdir_raw)
+                gitdir_resolved = gitdir_path.resolve()
+                if gitdir_resolved.parent.name == "worktrees" and gitdir_resolved.parent.parent.name == ".git":
+                    resolved = str(gitdir_resolved.parent.parent.parent)
+    _lru_set(_CANONICAL_WS_CACHE, norm, resolved, 512)
+    return resolved
+
+
+def _repo_aliases_by_name(summaries: list[dict[str, Any]]) -> dict[str, str]:
+    """Map unambiguous repository basenames from non-worktree jobs for pruned worktree recovery."""
+    counts: dict[str, set[str]] = {}
+    for item in summaries:
+        raw_cwd = item.get("cwd")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            continue
+        if _WORKTREE_RE.match(raw_cwd):
+            continue
+        canon = _resolve_canonical_workspace(raw_cwd)
+        if _WORKTREE_RE.match(canon):
+            continue
+        name = Path(canon).name
+        if name:
+            counts.setdefault(name, set()).add(canon)
+    return {name: next(iter(paths)) for name, paths in counts.items() if len(paths) == 1}
+
+
+def _effective_workspace(item: dict[str, Any], repo_aliases: dict[str, str] | None = None) -> str | None:
+    ws_root = item.get("workspace_root")
+    raw_cwd = item.get("cwd")
+    target = ws_root if isinstance(ws_root, str) and ws_root.strip() else raw_cwd
+    if not isinstance(target, str) or not target.strip():
+        return None
+    canon = _resolve_canonical_workspace(target)
+    m = _WORKTREE_RE.match(canon)
+    if m and repo_aliases and m.group(1) in repo_aliases:
+        return repo_aliases[m.group(1)]
+    return canon
+
+
 def _max_concurrent_jobs() -> int:
     raw = os.environ.get("CODEX_WORKER_MAX_CONCURRENT_JOBS", "12").strip()
     try:
@@ -275,6 +333,9 @@ def _render_markdown_log(payload: dict[str, Any]) -> str:
         f"- **Workspace**: `{payload.get('cwd')}`",
         f"- **Started**: {started} | **Elapsed**: {payload.get('elapsed_sec', 0)}s | **Thread**: `{payload.get('thread_id') or '-'}`",
     ]
+    if payload.get("images"):
+        imgs = ", ".join(f"`{p}`" for p in payload["images"])
+        lines.append(f"- **Images**: {imgs}")
     if payload.get("task_preview"):
         lines.extend(["", "## Prompt Sent to Codex", "", payload["task_preview"]])
 
@@ -381,6 +442,8 @@ def _build_job_summary(item: dict[str, Any]) -> dict[str, Any]:
         "conversation_id": item.get("conversation_id"),
         "parent_conversation_id": item.get("parent_conversation_id"),
         "root_conversation_id": item.get("root_conversation_id"),
+        "workspace_root": item.get("workspace_root"),
+        "images_count": len(item.get("images") or []),
         "worktree": item.get("worktree", False),
         "orphaned": bool(item.get("status") == "running" and (not isinstance(job_id, str) or job_id not in _JOBS)),
         "latest_step": _truncate(str(latest_detail or ""), 100),
@@ -499,12 +562,15 @@ def _new_job_record(
     conversation_id: str | None = None,
     parent_conversation_id: str | None = None,
     root_conversation_id: str | None = None,
+    images: list[str] | None = None,
     worktree: bool = False,
     sandbox: str = "workspace-write",
 ) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
     job_title = _derive_job_title(title, task_preview, tool)
+    norm_cwd_str = str(Path(cwd).expanduser().resolve())
+    canonical_ws = _resolve_canonical_workspace(norm_cwd_str)
     norm_conv = conversation_id.strip() if isinstance(conversation_id, str) and conversation_id.strip() else None
     norm_parent_conv = (
         parent_conversation_id.strip()
@@ -524,6 +590,8 @@ def _new_job_record(
         "status": "running",
         "tool": tool,
         "cwd": str(cwd),
+        **({"workspace_root": canonical_ws} if canonical_ws != norm_cwd_str else {}),
+        **({"images": list(images)} if images else {}),
         "model": model,
         "reasoning_effort": reasoning_effort,
         "provider_name": provider_name,
@@ -1417,6 +1485,7 @@ async def execute_codex_job(
     conversation_id: str | None = None,
     parent_conversation_id: str | None = None,
     root_conversation_id: str | None = None,
+    images: list[str] | None = None,
     worktree: bool = False,
     sandbox: str = "workspace-write",
     env: dict[str, str] | None = None,
@@ -1441,6 +1510,7 @@ async def execute_codex_job(
             conversation_id=conversation_id,
             parent_conversation_id=parent_conversation_id,
             root_conversation_id=root_conversation_id,
+            images=images,
             worktree=worktree,
             sandbox=sandbox,
         )
@@ -1595,6 +1665,7 @@ def start_codex_background_job(
     conversation_id: str | None = None,
     parent_conversation_id: str | None = None,
     root_conversation_id: str | None = None,
+    images: list[str] | None = None,
     worktree: bool = False,
     sandbox: str = "workspace-write",
     env: dict[str, str] | None = None,
@@ -1625,6 +1696,7 @@ def start_codex_background_job(
         conversation_id=conversation_id,
         parent_conversation_id=parent_conversation_id,
         root_conversation_id=root_conversation_id,
+        images=images,
         worktree=worktree,
         sandbox=sandbox,
     )
@@ -1889,19 +1961,30 @@ def _normalize_cwd_filter(cwd_filter: str | None) -> Path | None:
     return Path(cwd_filter).expanduser().resolve() if cwd_filter else None
 
 
-def _matches_cwd(item: dict[str, Any], cwd_filter: Path | None) -> bool:
+def _matches_cwd(
+    item: dict[str, Any],
+    cwd_filter: Path | None,
+    repo_aliases: dict[str, str] | None = None,
+) -> bool:
     if cwd_filter is None:
         return True
+    candidates: list[Path] = []
     raw_cwd = item.get("cwd")
-    if not isinstance(raw_cwd, str) or not raw_cwd:
-        return False
-    cwd = Path(raw_cwd).expanduser().resolve()
-    try:
-        return cwd.is_relative_to(cwd_filter)
-    except AttributeError:
-        return str(cwd) == str(cwd_filter) or str(cwd).startswith(
-            str(cwd_filter).rstrip(os.sep) + os.sep
-        )
+    if isinstance(raw_cwd, str) and raw_cwd:
+        candidates.append(Path(raw_cwd).expanduser().resolve())
+    effective = _effective_workspace(item, repo_aliases)
+    if effective:
+        candidates.append(Path(effective))
+    for candidate in candidates:
+        try:
+            if candidate.is_relative_to(cwd_filter):
+                return True
+        except AttributeError:
+            if str(candidate) == str(cwd_filter) or str(candidate).startswith(
+                str(cwd_filter).rstrip(os.sep) + os.sep
+            ):
+                return True
+    return False
 
 
 def _matches_conversation(
@@ -1940,6 +2023,7 @@ def _filter_and_sort_summaries(
     items = list(summaries)
     if not include_archived:
         items = [item for item in items if not item.get("archived", False)]
+    repo_aliases = _repo_aliases_by_name(items)
     if scope == "conversation":
         items = [
             item
@@ -1952,7 +2036,7 @@ def _filter_and_sort_summaries(
         ]
     elif scope == "workspace":
         base = _normalize_cwd_filter(cwd_filter)
-        items = [item for item in items if _matches_cwd(item, base)] if base is not None else []
+        items = [item for item in items if _matches_cwd(item, base, repo_aliases)] if base is not None else []
     elif scope is None and (conversation_id or root_conversation_id):
         items = [
             item
@@ -1965,7 +2049,7 @@ def _filter_and_sort_summaries(
         ]
     elif cwd_filter:
         base = _normalize_cwd_filter(cwd_filter)
-        items = [item for item in items if _matches_cwd(item, base)]
+        items = [item for item in items if _matches_cwd(item, base, repo_aliases)]
 
     if search:
         needle = search.casefold()
@@ -2236,17 +2320,17 @@ def get_monitor_snapshot(
         ]
         _enrich_changed_files_from_rollout(selected)
         _attach_rollout_subagents(selected)
+    repo_aliases = _repo_aliases_by_name(all_summaries)
     latest_by_cwd: dict[str, float] = {}
     for summary in all_summaries:
-        raw_cwd = summary.get("cwd")
-        if isinstance(raw_cwd, str) and raw_cwd.strip():
-            norm_cwd = str(Path(raw_cwd).expanduser().resolve())
+        eff = _effective_workspace(summary, repo_aliases)
+        if eff:
             ts_val = _started_at_value(summary)
-            if ts_val >= latest_by_cwd.get(norm_cwd, -1.0):
-                latest_by_cwd[norm_cwd] = ts_val
+            if ts_val >= latest_by_cwd.get(eff, -1.0):
+                latest_by_cwd[eff] = ts_val
     workspaces = [p for p, _ in sorted(latest_by_cwd.items(), key=lambda kv: kv[1], reverse=True)]
     norm_scope_cwd = (
-        str(Path(cwd_filter).expanduser().resolve())
+        _resolve_canonical_workspace(cwd_filter)
         if isinstance(cwd_filter, str) and cwd_filter.strip()
         else None
     )

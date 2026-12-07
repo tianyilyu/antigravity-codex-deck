@@ -75,11 +75,37 @@ ANTI_HEDGING_DIRECTIVE = (
 mcp = MCPServer("codex-worker")
 
 
+_ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif"}
+
+
 def _validate_cwd(cwd: str) -> Path:
     path = Path(cwd).expanduser().resolve()
     if not path.is_dir():
         raise ValueError(f"cwd does not exist or is not a directory: {cwd}")
     return path
+
+
+def _validate_images(images: list[str] | None, work_dir: Path) -> list[str]:
+    if not images:
+        return []
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw in images:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("Each image path must be a non-empty string")
+        candidate = Path(raw.strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = work_dir / candidate
+        path = candidate.resolve()
+        if not path.is_file():
+            raise ValueError(f"Image file not found: {raw}")
+        if path.suffix.lower() not in _ALLOWED_IMAGE_SUFFIXES:
+            raise ValueError(f"Unsupported image file extension: {path.name}")
+        path_str = str(path)
+        if path_str not in seen:
+            seen.add(path_str)
+            resolved.append(path_str)
+    return resolved
 
 
 def _load_codex_config() -> dict:
@@ -302,6 +328,7 @@ def _build_exec_args(
     reasoning_effort: str | None,
     model: str | None,
     worktree: bool,
+    images: list[str] | None = None,
 ) -> list[str]:
     args = [
         "exec",
@@ -312,6 +339,8 @@ def _build_exec_args(
     ]
     if worktree:
         args.append("--worktree")
+    for img in images or []:
+        args.append(f"--image={img}")
     args.extend(_common_codex_overrides(sandbox, reasoning_effort, model))
     args.append("-")
     return args
@@ -799,6 +828,7 @@ async def codex_run(
     model: str | None = None,
     provider_name: str | None = None,
     worktree: bool = False,
+    images: list[str] | None = None,
     conversation_id: str | None = None,
     parent_conversation_id: str | None = None,
     root_conversation_id: str | None = None,
@@ -816,9 +846,10 @@ async def codex_run(
         model, reasoning_effort, provider_name
     )
     work_dir = _validate_cwd(cwd)
+    validated_images = _validate_images(images, work_dir)
     tmp_dir, env = _prepare_provider_env(provider_name)
     full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[TASK]\n{prompt.strip()}"
-    args = _build_exec_args(work_dir, sandbox, reasoning_effort, model, worktree)
+    args = _build_exec_args(work_dir, sandbox, reasoning_effort, model, worktree, images=validated_images)
     result = await execute_codex_job(
         tool="codex_run",
         args=args,
@@ -835,6 +866,7 @@ async def codex_run(
         conversation_id=conv_id,
         parent_conversation_id=parent_conv_id,
         root_conversation_id=root_conv_id,
+        images=validated_images,
         worktree=worktree,
         sandbox=sandbox,
         env=env,
@@ -854,6 +886,7 @@ async def codex_start(
     model: str | None = None,
     provider_name: str | None = None,
     worktree: bool = False,
+    images: list[str] | None = None,
     timeout_sec: int = 0,
     batch_id: str | None = None,
     role: str | None = None,
@@ -878,9 +911,10 @@ async def codex_start(
         model, reasoning_effort, provider_name
     )
     work_dir = _validate_cwd(cwd)
+    validated_images = _validate_images(images, work_dir)
     tmp_dir, env = _prepare_provider_env(provider_name)
     full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[TASK]\n{prompt.strip()}"
-    args = _build_exec_args(work_dir, sandbox, reasoning_effort, model, worktree)
+    args = _build_exec_args(work_dir, sandbox, reasoning_effort, model, worktree, images=validated_images)
     handle = start_codex_background_job(
         tool="codex_start",
         args=args,
@@ -900,6 +934,7 @@ async def codex_start(
         conversation_id=conv_id,
         parent_conversation_id=parent_conv_id,
         root_conversation_id=root_conv_id,
+        images=validated_images,
         worktree=worktree,
         sandbox=sandbox,
         env=env,
@@ -972,6 +1007,7 @@ async def codex_reply(
     reasoning_effort: str | None = None,
     model: str | None = None,
     provider_name: str | None = None,
+    images: list[str] | None = None,
     conversation_id: str | None = None,
     parent_conversation_id: str | None = None,
     root_conversation_id: str | None = None,
@@ -994,8 +1030,11 @@ async def codex_reply(
         model, reasoning_effort, provider_name
     )
     work_dir = _validate_cwd(cwd)
+    validated_images = _validate_images(images, work_dir)
     tmp_dir, env = _prepare_provider_env(provider_name)
-    args, full_prompt = _build_resume_command(thread_id, prompt, sandbox, reasoning_effort, model)
+    args, full_prompt = _build_resume_command(
+        thread_id, prompt, sandbox, reasoning_effort, model, images=validated_images
+    )
     result = await execute_codex_job(
         tool="codex_reply",
         args=args,
@@ -1012,6 +1051,7 @@ async def codex_reply(
         conversation_id=conv_id,
         parent_conversation_id=parent_conv_id,
         root_conversation_id=root_conv_id,
+        images=validated_images,
         sandbox=sandbox,
         env=env,
         tmp_dir=tmp_dir,
@@ -1026,6 +1066,7 @@ def _build_resume_command(
     sandbox: str,
     reasoning_effort: str | None,
     model: str | None,
+    images: list[str] | None = None,
 ) -> tuple[list[str], str]:
     args = [
         "exec",
@@ -1033,6 +1074,7 @@ def _build_resume_command(
         "--json",
         "--skip-git-repo-check",
         *_common_codex_overrides(sandbox, reasoning_effort, model),
+        *(f"--image={img}" for img in (images or [])),
         thread_id,
         "-",
     ]
@@ -1050,6 +1092,7 @@ async def codex_reply_start(
     reasoning_effort: str | None = None,
     model: str | None = None,
     provider_name: str | None = None,
+    images: list[str] | None = None,
     batch_id: str | None = None,
     role: str | None = None,
     parent_job_id: str | None = None,
@@ -1075,8 +1118,11 @@ async def codex_reply_start(
         model, reasoning_effort, provider_name
     )
     work_dir = _validate_cwd(cwd)
+    validated_images = _validate_images(images, work_dir)
     tmp_dir, env = _prepare_provider_env(provider_name)
-    args, full_prompt = _build_resume_command(thread_id, prompt, sandbox, reasoning_effort, model)
+    args, full_prompt = _build_resume_command(
+        thread_id, prompt, sandbox, reasoning_effort, model, images=validated_images
+    )
     handle = start_codex_background_job(
         tool="codex_reply_start",
         args=args,
@@ -1096,6 +1142,7 @@ async def codex_reply_start(
         conversation_id=conv_id,
         parent_conversation_id=parent_conv_id,
         root_conversation_id=root_conv_id,
+        images=validated_images,
         sandbox=sandbox,
         env=env,
         tmp_dir=tmp_dir,

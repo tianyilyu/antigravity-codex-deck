@@ -73,6 +73,8 @@ interface JobSummary {
   parent_conversation_id?: string | null;
   root_conversation_id?: string | null;
   worktree?: boolean;
+  workspace_root?: string | null;
+  images_count?: number;
   orphaned?: boolean;
   latest_step?: string;
   total_added?: number | null;
@@ -88,6 +90,7 @@ interface JobDetail extends JobSummary {
   thread_id?: string | null;
   task_preview?: string;
   directive_note?: string;
+  images?: string[];
   full_events?: FullEvent[];
   changed_files?: ChangedFile[];
   subagents?: SubAgentInfo[];
@@ -511,16 +514,37 @@ function pruneExpandedSet(target: Set<string>, activeJobId: string | null | unde
   }
 }
 
+function formatWorkspaceLabel(ws: string, allWorkspaces: string[]): string {
+  const parts = ws.split('/').filter(Boolean);
+  const base = parts[parts.length - 1] || ws;
+  const dupCount = allWorkspaces.filter((other) => (other.split('/').filter(Boolean).pop() || other) === base).length;
+  if (dupCount <= 1) return base;
+  const wtMatch = ws.match(/\/\.codex\/worktrees\/([^/]+)\//);
+  if (wtMatch) return `${base} (worktree ${wtMatch[1]})`;
+  const parent = parts[parts.length - 2];
+  return parent ? `${base} (${parent})` : ws;
+}
+
 function syncKnownWorkspaces(snap: MonitorSnapshot): void {
+  if (snap.workspaces && snap.workspaces.length) {
+    const ordered = new Set<string>();
+    if (snap.scope_workspace_cwd) ordered.add(snap.scope_workspace_cwd);
+    for (const ws of snap.workspaces) {
+      if (ws) ordered.add(ws);
+    }
+    knownWorkspaces = Array.from(ordered);
+    return;
+  }
   const seen = new Set<string>(knownWorkspaces);
   if (snap.scope_workspace_cwd) seen.add(snap.scope_workspace_cwd);
-  for (const ws of snap.workspaces || []) {
-    if (ws) seen.add(ws);
-  }
   for (const j of snap.jobs || []) {
-    if (j.cwd) seen.add(j.cwd);
+    if (j.workspace_root) seen.add(j.workspace_root);
+    else if (j.cwd && !/\/\.codex\/worktrees\/[^/]+\//.test(j.cwd)) seen.add(j.cwd);
   }
-  if (snap.selected_job?.cwd) seen.add(snap.selected_job.cwd);
+  if (snap.selected_job?.workspace_root) seen.add(snap.selected_job.workspace_root);
+  else if (snap.selected_job?.cwd && !/\/\.codex\/worktrees\/[^/]+\//.test(snap.selected_job.cwd)) {
+    seen.add(snap.selected_job.cwd);
+  }
   knownWorkspaces = Array.from(seen);
 }
 
@@ -1165,8 +1189,8 @@ function render(force = false): void {
   const wsOptions = knownWorkspaces.length
     ? knownWorkspaces
         .map((ws) => {
-          const base = ws.split('/').filter(Boolean).pop() || ws;
-          return `<option value="${esc(ws)}" ${ws === activeWs ? 'selected' : ''} title="${esc(ws)}">📁 ${esc(base)}</option>`;
+          const label = formatWorkspaceLabel(ws, knownWorkspaces);
+          return `<option value="${esc(ws)}" ${ws === activeWs ? 'selected' : ''} title="${esc(ws)}">📁 ${esc(label)}</option>`;
         })
         .join('')
     : '<option value="">未检测到项目目录</option>';
@@ -1349,6 +1373,19 @@ function render(force = false): void {
                 <span class="cwd-pill">${esc(job.directive_note ? '已附带去废话系统约束' : '')}</span>
               </div>
               <div class="md-box">${renderMarkdown(job.task_preview, job.cwd)}</div>
+              ${
+                job.images && job.images.length
+                  ? `<div class="controls" style="margin-top:6px;">
+                      <span class="effort-pills-label">附带图片:</span>
+                      ${job.images
+                        .map((imgPath) => {
+                          const name = imgPath.split('/').filter(Boolean).pop() || imgPath;
+                          return `<button type="button" class="md-file-pill btn-open-file" data-abs="${esc(imgPath)}" title="${esc(imgPath)}">🖼️ <span class="md-file-label">${esc(name)}</span></button>`;
+                        })
+                        .join('')}
+                    </div>`
+                  : ''
+              }
               ${
                 job.directive_note
                   ? `<details class="step" style="margin-top:6px;"><summary><span class="step-head"><span class="step-kind">系统约束</span><span class="step-title">查看附加的去防御性执行规则</span></span></summary><pre class="step-body">${esc(job.directive_note)}</pre></details>`
