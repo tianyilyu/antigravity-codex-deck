@@ -1393,6 +1393,110 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("\n- Line A\n- Line B", summary)
             self.assertEqual(steps[1]["meta"]["exit_code"], 0)
 
+    def test_monitor_snapshot_groups_conversations_from_all_summaries(self) -> None:
+        workspace = runner.JOBS_DIR / "project"
+        main = self._create_job(cwd=str(workspace), started_at=100, title="Main")
+        main.update(conversation_id="chat-a", root_conversation_id="chat-a")
+        live = self._create_job(cwd=str(workspace), started_at=200, status="running", title="Live child")
+        live.update(conversation_id="child-a", root_conversation_id="chat-a")
+        latest = self._create_job(cwd=str(workspace / "src"), started_at=300, title="Latest child")
+        latest.update(conversation_id="child-b", root_conversation_id="chat-a", workspace_root=str(workspace))
+        recent = self._create_job(started_at=400, title="Recent chat")
+        recent.update(conversation_id="chat-b")
+        orphan = self._create_job(started_at=500, status="running")
+        orphan.update(root_conversation_id="chat-c")
+        archived = self._create_job(started_at=700, archived=True, title="Archived child")
+        archived.update(conversation_id="child-c", root_conversation_id="chat-a")
+        for job in (main, live, latest, recent, orphan, archived):
+            runner._persist_job(job)
+        runner._JOBS.pop(str(orphan["job_id"]))
+        self._create_job(started_at=600, title="Legacy")
+
+        with (
+            mock.patch.object(runner, "_all_job_summaries", wraps=runner._all_job_summaries) as load_summaries,
+            mock.patch.object(runner, "_effective_workspace", wraps=runner._effective_workspace) as effective_workspace,
+        ):
+            snapshot = runner.get_monitor_snapshot(scope="conversation", conversation_id="chat-b", limit=1)
+        load_summaries.assert_called_once_with()
+        self.assertEqual(effective_workspace.call_count, 7)
+        self.assertEqual([job["job_id"] for job in snapshot["jobs"]], [recent["job_id"]])
+        conversations = snapshot["conversations"]
+        self.assertEqual(
+            [item["conversation_key"] for item in conversations],
+            ["chat-a", "__unscoped__", "chat-c", "chat-b"],
+        )
+        self.assertEqual(conversations[0], {
+            "conversation_key": "chat-a",
+            "conversation_id": "child-b",
+            "root_conversation_id": "chat-a",
+            "label": "project · Latest child",
+            "workspace": str(workspace.resolve()),
+            "job_count": 3,
+            "live_running_count": 1,
+            "latest_started_at": 300,
+        })
+        self.assertEqual(conversations[1]["label"], "早期未绑定对话")
+        self.assertIsNone(conversations[1]["conversation_id"])
+        self.assertIsNone(conversations[1]["root_conversation_id"])
+        self.assertEqual([item["job_count"] for item in conversations], [3, 1, 1, 1])
+        self.assertEqual([item["live_running_count"] for item in conversations], [1, 0, 0, 0])
+        self.assertIsNone(conversations[-1]["root_conversation_id"])
+
+    def test_monitor_snapshot_conversations_omit_empty_and_archived_buckets(self) -> None:
+        self.assertEqual(runner.get_monitor_snapshot()["conversations"], [])
+        self._create_job(archived=True, title="Archived legacy")
+        archived = self._create_job(archived=True, title="Archived chat")
+        archived.update(conversation_id="archived-chat", root_conversation_id="archived-chat")
+        runner._persist_job(archived)
+        self.assertEqual(runner.get_monitor_snapshot(include_archived=True)["conversations"], [])
+        scoped = self._create_job(title="Active chat")
+        scoped.update(conversation_id="active-chat")
+        runner._persist_job(scoped)
+        snapshot = runner.get_monitor_snapshot(scope="workspace", cwd_filter="/missing-project", include_archived=True)
+        self.assertEqual(snapshot["jobs"], [])
+        self.assertEqual([item["conversation_key"] for item in snapshot["conversations"]], ["active-chat"])
+        self.assertEqual(snapshot["conversations"][0]["job_count"], 1)
+
+    def test_monitor_snapshot_unscoped_filter_preserves_uuid_and_empty_matching(self) -> None:
+        root_id = "019b1111-2222-3333-4444-555566667777"
+        child_id = "019b1111-2222-3333-4444-888899990000"
+        root = self._create_job(title="Root")
+        root.update(conversation_id=root_id, root_conversation_id=root_id)
+        child = self._create_job(title="Child")
+        child.update(conversation_id=child_id, parent_conversation_id=root_id, root_conversation_id=root_id)
+        root_only = self._create_job(title="Root only")
+        root_only.update(root_conversation_id=root_id)
+        legacy = self._create_job(title="Legacy")
+        parent_only = self._create_job(title="Parent only")
+        parent_only.update(parent_conversation_id="legacy-parent")
+        archived_legacy = self._create_job(archived=True, title="Archived legacy")
+        for job in (root, child, root_only, parent_only):
+            runner._persist_job(job)
+
+        snapshot = runner.get_monitor_snapshot(
+            scope="conversation", conversation_id="  __unscoped__  ", root_conversation_id=root_id,
+        )
+        legacy_ids = {legacy["job_id"], parent_only["job_id"]}
+        self.assertEqual({job["job_id"] for job in snapshot["jobs"]}, legacy_ids)
+        snapshot = runner.get_monitor_snapshot(
+            scope="conversation", conversation_id="__unscoped__", include_archived=True,
+        )
+        self.assertEqual({job["job_id"] for job in snapshot["jobs"]}, legacy_ids | {archived_legacy["job_id"]})
+        for filters in ({"conversation_id": root_id}, {"root_conversation_id": root_id}):
+            with self.subTest(filters=filters):
+                snapshot = runner.get_monitor_snapshot(scope="conversation", **filters)
+                self.assertEqual(
+                    {job["job_id"] for job in snapshot["jobs"]},
+                    {root["job_id"], child["job_id"], root_only["job_id"]},
+                )
+        snapshot = runner.get_monitor_snapshot(
+            scope="conversation", conversation_id=child_id, root_conversation_id=root_id,
+        )
+        self.assertEqual([job["job_id"] for job in snapshot["jobs"]], [child["job_id"]])
+        self.assertTrue(runner._matches_conversation(root, conversation_id=" ", root_conversation_id=""))
+        self.assertTrue(runner._matches_conversation(legacy))
+        self.assertFalse(runner._matches_conversation(root, conversation_id=child_id))
+
     def test_monitor_snapshot_normalizes_host_fields_and_workspace_fallback(self) -> None:
         workspace = str((runner.JOBS_DIR / "host").resolve())
         inside = self._create_job(cwd=workspace)

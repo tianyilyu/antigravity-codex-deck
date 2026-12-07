@@ -160,15 +160,57 @@ input {
   border: 1px solid var(--color-border-secondary, rgba(255, 255, 255, 0.08));
 }
 
-.scope-btn:disabled {
-  opacity: 0.4;
+.scope-bar .controls {
+  flex: 1;
+  min-width: 0;
 }
 
 .scope-ws-select {
-  max-width: 170px;
+  flex: 1;
+  min-width: 0;
+  max-width: min(260px, 100%);
   padding: 2px 6px;
   font-size: 11px;
   border-radius: 999px;
+}
+
+.control-deck {
+  padding: 6px 10px;
+}
+
+.deck-strip,
+.deck-quick-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.deck-quick-controls {
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.deck-policy {
+  min-width: 60px;
+  max-width: 180px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--color-background-primary, #111318);
+  color: var(--color-text-secondary, #9ca3af);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#btn-deck-toggle {
+  flex-shrink: 0;
+}
+
+.deck-details {
+  margin-top: 8px;
 }
 
 .deck-grid {
@@ -198,10 +240,9 @@ input {
 
 .effort-pills {
   display: flex;
-  flex-wrap: wrap;
+  flex-shrink: 0;
   align-items: center;
-  gap: 5px;
-  margin-bottom: 8px;
+  gap: 4px;
 }
 
 .effort-pills-label {
@@ -807,7 +848,19 @@ details.step summary {
   border-radius: 7px;
   background: var(--color-background-primary, #111318);
   border: 1px solid var(--color-border-secondary, rgba(255, 255, 255, 0.08));
-  margin-bottom: 8px;
+  margin-top: 6px;
+  font-size: 11.5px;
+}
+
+.retention-details {
+  margin-top: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--color-border-secondary, rgba(255, 255, 255, 0.08));
+}
+
+.retention-details summary {
+  cursor: pointer;
+  color: var(--color-text-secondary, #9ca3af);
   font-size: 11.5px;
 }
 
@@ -826,6 +879,36 @@ details.step summary {
   gap: 6px;
   max-height: 290px;
   overflow-y: auto;
+}
+
+.session-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.session-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 2px;
+}
+
+.session-group-title {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-secondary, #9ca3af);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
 }
 
 .session-row {
@@ -868,6 +951,21 @@ details.step summary {
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-title-line .badge,
+.session-resume-pill {
+  flex-shrink: 0;
+}
+
+.session-directory-pill,
+.session-resume-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--color-background-secondary, #1a1d24);
+  color: var(--color-text-secondary, #9ca3af);
+  font-size: 10.5px;
   white-space: nowrap;
 }
 

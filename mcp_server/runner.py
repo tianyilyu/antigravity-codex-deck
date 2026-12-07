@@ -2020,6 +2020,8 @@ def _matches_conversation(
     item_cid = item.get("conversation_id")
     item_pcid = item.get("parent_conversation_id")
     item_rcid = item.get("root_conversation_id")
+    if cid == "__unscoped__":
+        return not item_cid and not item_rcid
     if cid is not None:
         return cid in (item_cid, item_pcid, item_rcid)
     return rcid in (item_rcid, item_cid)
@@ -2363,12 +2365,39 @@ def get_monitor_snapshot(
         _attach_rollout_subagents(selected)
     repo_aliases = _repo_aliases_by_name(all_summaries)
     latest_by_cwd: dict[str, float] = {}
+    conversations_by_key: dict[str, dict[str, Any]] = {}
     for summary in all_summaries:
         eff = _effective_workspace(summary, repo_aliases)
+        ts_val = _started_at_value(summary)
         if eff:
-            ts_val = _started_at_value(summary)
             if ts_val >= latest_by_cwd.get(eff, -1.0):
                 latest_by_cwd[eff] = ts_val
+        if summary.get("archived", False):
+            continue
+        key = summary.get("root_conversation_id") or summary.get("conversation_id") or "__unscoped__"
+        conversation = conversations_by_key.setdefault(key, {
+            "conversation_key": key,
+            "job_count": 0,
+            "live_running_count": 0,
+        })
+        conversation["job_count"] += 1
+        conversation["live_running_count"] += int(_is_live_running(summary))
+        if ts_val >= conversation.get("latest_started_at", float("-inf")):
+            title = _truncate(str(summary.get("title") or "Codex"), 48)
+            unscoped = key == "__unscoped__"
+            label = f"{Path(eff).name} · {title}" if eff else title
+            conversation.update(
+                conversation_id=None if unscoped else summary.get("conversation_id"),
+                root_conversation_id=None if unscoped else summary.get("root_conversation_id"),
+                label="早期未绑定对话" if unscoped else label,
+                workspace=eff,
+                latest_started_at=ts_val,
+            )
+    conversations = list(conversations_by_key.values())
+    conversations.sort(
+        key=lambda item: (item["live_running_count"] > 0, item["latest_started_at"]),
+        reverse=True,
+    )
     workspaces = [p for p, _ in sorted(latest_by_cwd.items(), key=lambda kv: kv[1], reverse=True)]
     for cwd in (norm_host_cwd, norm_scope_cwd):
         if cwd and cwd not in workspaces:
@@ -2400,6 +2429,7 @@ def get_monitor_snapshot(
         "selected_job_id": selected_id,
         "selected_job": selected,
         "session_stats": get_session_stats(summaries=all_summaries),
+        "conversations": conversations,
         "scope": resolved_scope,
         "scope_conversation_id": conversation_id,
         "scope_root_conversation_id": root_conversation_id,

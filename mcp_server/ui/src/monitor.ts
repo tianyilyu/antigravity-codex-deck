@@ -138,8 +138,20 @@ interface SessionStats {
   total_bytes: number;
 }
 
+interface ConversationSummary {
+  conversation_key: string;
+  conversation_id: string | null;
+  root_conversation_id: string | null;
+  label: string;
+  workspace: string | null;
+  job_count: number;
+  live_running_count: number;
+  latest_started_at: number;
+}
+
 interface MonitorSnapshot {
   jobs?: JobSummary[];
+  conversations?: ConversationSummary[];
   selected_job_id?: string | null;
   selected_job?: JobDetail | null;
   defaults?: DefaultsConfig;
@@ -184,7 +196,9 @@ let lastContextSyncAt = 0;
 let knownWorkspaces: string[] = [];
 let autoFollow = true;
 let showFleetAll = false;
+let showControlDetails = false;
 let showSessionManager = false;
+let retentionExpanded = false;
 let sessionIncludeArchived = false;
 let sessionScopeCwd = false;
 let sessionSearch = '';
@@ -475,9 +489,9 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
     .map((j) => `${j.job_id}:${j.status}:${Boolean(j.orphaned)}:${j.pinned ? 1 : 0}:${j.archived ? 1 : 0}:${j.title || ''}:${j.event_count}:${j.latest_step || ''}`)
     .join('|');
   const defKey = JSON.stringify(snap.defaults || {});
-  const sesKey = `${showSessionManager}:${sessionIncludeArchived}:${sessionScopeCwd}:${sessionSearch}:${editingTitleJobId || ''}:${confirmActionKey || ''}:${JSON.stringify(snap.session_policy || {})}:${JSON.stringify(snap.session_stats || {})}`;
-  const scopeKey = `${scopeMode}:${pinnedConversationId}:${pinnedRootConversationId}:${pinnedWorkspaceCwd}:${knownWorkspaces.join(',')}`;
-  if (!job) return `empty|${jobsKey}|${defKey}|${sesKey}|${scopeKey}|${showFleetAll}|${statusNotice}`;
+  const sesKey = `${showSessionManager}:${retentionExpanded}:${sessionIncludeArchived}:${sessionScopeCwd}:${sessionSearch}:${editingTitleJobId || ''}:${confirmActionKey || ''}:${JSON.stringify(snap.session_policy || {})}:${JSON.stringify(snap.session_stats || {})}`;
+  const scopeKey = `${scopeMode}:${pinnedConversationId}:${pinnedRootConversationId}:${pinnedWorkspaceCwd}:${knownWorkspaces.join(',')}:${JSON.stringify(snap.conversations || [])}`;
+  if (!job) return `empty|${jobsKey}|${defKey}|${sesKey}|${scopeKey}|${showControlDetails}|${showFleetAll}|${statusNotice}`;
   const evs = job.full_events || [];
   const lastStep = evs.length ? evs[evs.length - 1].step : 0;
   const saKey = (job.subagents || [])
@@ -497,11 +511,8 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
     (job.summary || '').length,
     (job.diff_preview || '').length,
     filterMode,
-    scopeMode,
-    pinnedConversationId || '',
-    pinnedRootConversationId || '',
-    pinnedWorkspaceCwd || '',
-    knownWorkspaces.join(','),
+    scopeKey,
+    showControlDetails,
     showFleetAll,
     statusNotice,
   ].join('#');
@@ -614,6 +625,24 @@ function activeWorkspaceCwd(): string | undefined {
   return undefined;
 }
 
+function jobConversationKey(job: JobSummary): string {
+  return job.root_conversation_id || job.conversation_id || '__unscoped__';
+}
+
+function selectConversation(key: string): void {
+  const conversation = snapshot.conversations?.find((item) => item.conversation_key === key);
+  const job = snapshot.jobs?.find((item) => jobConversationKey(item) === key);
+  pinnedConversationId = key;
+  pinnedRootConversationId = key === '__unscoped__'
+    ? null
+    : conversation?.root_conversation_id || job?.root_conversation_id || null;
+  scopeMode = 'conversation';
+  manualScopeOverride = true;
+  manualWorkspaceOverride = false;
+  autoFollow = true;
+  void refreshSnapshot(undefined, true);
+}
+
 function appendScopeArgs(args: Record<string, unknown>, forSnapshot = true): void {
   if (!scopeInitialized && forSnapshot) {
     delete args.scope;
@@ -693,8 +722,15 @@ function capturePinnedScope(snap: MonitorSnapshot, allowUpdateOnHostChange = tru
       : nextHostWorkspaceCwd ? 'workspace' : 'all';
     autoFollow = true;
   } else {
-    pinnedConversationId = snap.scope_conversation_id ?? pinnedConversationId;
-    pinnedRootConversationId = snap.scope_root_conversation_id ?? pinnedRootConversationId;
+    if (!manualScopeOverride) {
+      if (snap.scope_conversation_id || snap.scope_root_conversation_id) {
+        pinnedConversationId = snap.scope_conversation_id ?? null;
+        pinnedRootConversationId = snap.scope_root_conversation_id ?? null;
+      } else {
+        pinnedConversationId = nextHostConversationId ?? pinnedConversationId;
+        pinnedRootConversationId = nextHostRootConversationId ?? pinnedRootConversationId;
+      }
+    }
     if (!manualWorkspaceOverride) pinnedWorkspaceCwd = snap.scope_workspace_cwd ?? pinnedWorkspaceCwd;
   }
   if (!scopeInitialized) {
@@ -723,7 +759,10 @@ function syncPolling(): void {
 }
 
 async function refreshSnapshot(jobId?: string, forceRender = false): Promise<void> {
-  if (inFlight) return;
+  if (inFlight) {
+    if (forceRender) syncContextOnResume();
+    return;
+  }
   inFlight = true;
   let hostChanged = false;
   try {
@@ -945,57 +984,84 @@ function renderSessionManager(jobs: JobSummary[]): string {
     retention_days: 14,
   };
 
-  const rowsHtml = jobs.length
-    ? jobs
-        .map((j) => {
-          const isSelected = j.job_id === snapshot.selected_job_id;
-          const status = formatJobStatus(j);
-          const cwdBase = j.cwd ? j.cwd.split('/').filter(Boolean).pop() || j.cwd : '';
-          const diffBadge =
-            typeof j.total_added === 'number' || typeof j.total_removed === 'number'
-              ? `<span class="stat-add">+${j.total_added ?? 0}</span><span class="stat-del">-${j.total_removed ?? 0}</span>`
-              : '';
-          const delConfirm = confirmActionKey === `del:${j.job_id}`;
-          const titlePart =
-            editingTitleJobId === j.job_id
-              ? `<input id="session-rename-input" class="session-search" value="${esc(editingTitleDraft)}" style="max-width:240px;" />
-                 <button type="button" class="btn btn-primary btn-ses-rename-save" data-job-id="${esc(j.job_id)}">保存</button>
-                 <button type="button" class="btn btn-ses-rename-cancel">取消</button>`
-              : `<button type="button" class="btn btn-pin ${j.pinned ? 'pinned' : ''}" data-job-id="${esc(j.job_id)}" data-pinned="${j.pinned ? '1' : '0'}" title="${j.pinned ? '取消置顶' : '置顶保护'}">${j.pinned ? '★' : '☆'}</button>
-                 <span class="session-title-text" title="${esc(j.title || j.job_id)}">${esc(j.title || j.job_id)}</span>
-                 <span class="badge ${esc(status.cssClass)}" title="${esc(status.tooltip)}">${esc(status.label)}</span>
-                 ${j.archived ? '<span class="step-kind">已归档</span>' : ''}`;
+  const groups = new Map<string, JobSummary[]>();
+  for (const job of jobs) {
+    const key = jobConversationKey(job);
+    const group = groups.get(key) || [];
+    group.push(job);
+    groups.set(key, group);
+  }
+  const renderRows = (group: JobSummary[]) => group
+    .map((j) => {
+      const isSelected = j.job_id === snapshot.selected_job_id;
+      const status = formatJobStatus(j);
+      const statusMark = isLiveRunning(j) ? '● ' : j.status === 'completed' ? '✓ ' : '';
+      const workspace = j.workspace_root || j.cwd || '';
+      const cwdBase = workspace.split('/').filter(Boolean).pop() || workspace;
+      const diffBadge =
+        typeof j.total_added === 'number' || typeof j.total_removed === 'number'
+          ? `<span class="stat-add">+${j.total_added ?? 0}</span><span class="stat-del">-${j.total_removed ?? 0}</span>`
+          : '';
+      const delConfirm = confirmActionKey === `del:${j.job_id}`;
+      const titlePart =
+        editingTitleJobId === j.job_id
+          ? `<input id="session-rename-input" class="session-search" value="${esc(editingTitleDraft)}" style="max-width:240px;" />
+             <button type="button" class="btn btn-primary btn-ses-rename-save" data-job-id="${esc(j.job_id)}">保存</button>
+             <button type="button" class="btn btn-ses-rename-cancel">取消</button>`
+          : `<button type="button" class="btn btn-pin ${j.pinned ? 'pinned' : ''}" data-job-id="${esc(j.job_id)}" data-pinned="${j.pinned ? '1' : '0'}" title="${j.pinned ? '取消置顶' : '置顶保护'}">${j.pinned ? '★' : '☆'}</button>
+             <span class="badge ${esc(status.cssClass)}" title="${esc(status.tooltip)}">${statusMark}${esc(status.label)}</span>
+             <span class="session-title-text" title="${esc(j.title || j.job_id)}">${esc(j.title || j.job_id)}</span>
+             ${j.parent_job_id ? `<span class="session-resume-pill" title="续跑自 ${esc(j.parent_job_id)}">↩ 续跑</span>` : ''}
+             ${j.archived ? '<span class="step-kind">已归档</span>' : ''}`;
 
-          return `
-            <div class="session-row ${isSelected ? 'active' : ''} ${j.archived ? 'archived' : ''}">
-              <div class="session-main">
-                <div class="session-title-line">${titlePart}</div>
-                <div class="fleet-meta">
-                  <span>${esc(j.job_id)}</span>
-                  ${cwdBase ? `<span title="${esc(j.cwd || '')}">📁 ${esc(cwdBase)}</span>` : ''}
-                  <span>${esc(j.elapsed_sec ?? 0)}s</span>
-                  ${diffBadge}
-                </div>
-              </div>
-              <div class="controls">
-                ${
-                  editingTitleJobId === j.job_id
-                    ? ''
-                    : `<button type="button" class="btn btn-ses-open ${isSelected ? 'btn-active' : ''}" data-job-id="${esc(j.job_id)}">打开</button>
-                       <button type="button" class="btn btn-ses-rename" data-job-id="${esc(j.job_id)}" data-title="${esc(j.title || '')}">改名</button>
-                       <button type="button" class="btn btn-ses-archive" data-job-id="${esc(j.job_id)}" data-archived="${j.archived ? '1' : '0'}">${j.archived ? '恢复' : '归档'}</button>
-                       ${
-                         isLiveRunning(j)
-                           ? ''
-                           : `<button type="button" class="btn ${delConfirm ? 'btn-danger' : ''} btn-ses-delete" data-job-id="${esc(j.job_id)}">${delConfirm ? '确认删除?' : '删除'}</button>`
-                       }`
-                }
-              </div>
+      return `
+        <div class="session-row ${isSelected ? 'active' : ''} ${j.archived ? 'archived' : ''}">
+          <div class="session-main">
+            <div class="session-title-line">${titlePart}</div>
+            <div class="fleet-meta">
+              <span>${esc(j.job_id)}</span>
+              ${cwdBase ? `<span class="session-directory-pill" title="${esc(workspace)}">📁 ${esc(cwdBase)}</span>` : ''}
+              <span>${esc(j.elapsed_sec ?? 0)}s</span>
+              ${diffBadge}
             </div>
-          `;
-        })
-        .join('')
-    : '<div class="muted">当前过滤条件下无历史会话记录（可取消搜索或打开“含归档”）</div>';
+          </div>
+          <div class="controls">
+            ${
+              editingTitleJobId === j.job_id
+                ? ''
+                : `<button type="button" class="btn btn-ses-open ${isSelected ? 'btn-active' : ''}" data-job-id="${esc(j.job_id)}">打开</button>
+                   <button type="button" class="btn btn-ses-rename" data-job-id="${esc(j.job_id)}" data-title="${esc(j.title || '')}">改名</button>
+                   <button type="button" class="btn btn-ses-archive" data-job-id="${esc(j.job_id)}" data-archived="${j.archived ? '1' : '0'}">${j.archived ? '恢复' : '归档'}</button>
+                   ${
+                     isLiveRunning(j)
+                       ? ''
+                       : `<button type="button" class="btn ${delConfirm ? 'btn-danger' : ''} btn-ses-delete" data-job-id="${esc(j.job_id)}">${delConfirm ? '确认删除?' : '删除'}</button>`
+                   }`
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+  const activeConversationKey = pinnedRootConversationId || pinnedConversationId;
+  const rowsHtml = Array.from(groups, ([key, group]) => {
+    const conversation = snapshot.conversations?.find((item) => item.conversation_key === key);
+    const label = key === '__unscoped__'
+      ? '📁 早期未绑定对话'
+      : key === activeConversationKey
+        ? '💬 当前对话'
+        : `💬 ${conversation?.label || group[0].title || clipChars(key, 8)}`;
+    return `
+      <div class="session-group">
+        ${groups.size > 1 ? `<div class="session-group-header">
+          <button type="button" class="session-group-title btn-ses-conversation" data-conv-key="${esc(key)}" title="${esc(label)}">${esc(label)}</button>
+          <span class="muted">(${group.length})</span>
+          <button type="button" class="btn btn-pill btn-ses-conversation" data-conv-key="${esc(key)}">仅看此对话</button>
+        </div>` : ''}
+        ${renderRows(group)}
+      </div>
+    `;
+  }).join('') || '<div class="muted">当前过滤条件下无历史会话记录（可取消搜索或打开“含归档”）</div>';
 
   const modeOpts = [
     ['keep_all', '永久保留 (手动整理)'],
@@ -1012,7 +1078,7 @@ function renderSessionManager(jobs: JobSummary[]): string {
   return `
     <div class="card">
       <div class="card-title">
-        <span class="card-title-main">历史与会话管理（活跃 ${stats.active_count} · 置顶 ${stats.pinned_count} · 归档 ${stats.archived_count} · ${sizeKb} KB）</span>
+        <span class="card-title-main">线程/历史（活跃 ${stats.active_count} · 置顶 ${stats.pinned_count} · 归档 ${stats.archived_count} · ${sizeKb} KB）</span>
         <button type="button" id="btn-ses-close" class="btn">收起</button>
       </div>
       <div class="session-toolbar">
@@ -1020,24 +1086,27 @@ function renderSessionManager(jobs: JobSummary[]): string {
         <button type="button" id="btn-ses-cwd" class="btn ${sessionScopeCwd ? 'btn-active' : ''}">仅看当前项目</button>
         <button type="button" id="btn-ses-archived" class="btn ${sessionIncludeArchived ? 'btn-active' : ''}">含归档 (${stats.archived_count})</button>
       </div>
-      <div class="session-retention-bar">
-        <div class="controls">
-          <span class="effort-pills-label">保留策略:</span>
-          <select id="ret-mode" class="select" style="max-width:170px;">${modeOpts}</select>
-          <span class="effort-pills-label">保留</span>
-          <input id="ret-keep" type="number" min="5" max="1000" class="input-num" value="${esc(policy.retention_keep)}" />
-          <span class="effort-pills-label">条 /</span>
-          <input id="ret-days" type="number" min="1" max="365" class="input-num" value="${esc(policy.retention_days)}" />
-          <span class="effort-pills-label">天</span>
-          <button type="button" id="btn-ret-save" class="btn btn-primary">应用策略</button>
-        </div>
-        <div class="controls">
-          <button type="button" id="btn-bulk-archive" class="btn">归档已完成</button>
-          <button type="button" id="btn-bulk-clear-arch" class="btn ${clearArchConfirm ? 'btn-danger' : ''}">${clearArchConfirm ? '确认清空归档?' : '清空归档'}</button>
-          <button type="button" id="btn-bulk-clear-done" class="btn ${clearDoneConfirm ? 'btn-danger' : ''}">${clearDoneConfirm ? '确认清理已完成?' : '清理已完成'}</button>
-        </div>
-      </div>
       <div class="session-list">${rowsHtml}</div>
+      <details class="retention-details" ${retentionExpanded ? 'open' : ''}>
+        <summary>⚙️ 自动清理与保留策略</summary>
+        <div class="session-retention-bar">
+          <div class="controls">
+            <span class="effort-pills-label">保留策略:</span>
+            <select id="ret-mode" class="select" style="max-width:170px;">${modeOpts}</select>
+            <span class="effort-pills-label">保留</span>
+            <input id="ret-keep" type="number" min="5" max="1000" class="input-num" value="${esc(policy.retention_keep)}" />
+            <span class="effort-pills-label">条 /</span>
+            <input id="ret-days" type="number" min="1" max="365" class="input-num" value="${esc(policy.retention_days)}" />
+            <span class="effort-pills-label">天</span>
+            <button type="button" id="btn-ret-save" class="btn btn-primary">应用策略</button>
+          </div>
+          <div class="controls">
+            <button type="button" id="btn-bulk-archive" class="btn">归档已完成</button>
+            <button type="button" id="btn-bulk-clear-arch" class="btn ${clearArchConfirm ? 'btn-danger' : ''}">${clearArchConfirm ? '确认清空归档?' : '清空归档'}</button>
+            <button type="button" id="btn-bulk-clear-done" class="btn ${clearDoneConfirm ? 'btn-danger' : ''}">${clearDoneConfirm ? '确认清理已完成?' : '清理已完成'}</button>
+          </div>
+        </div>
+      </details>
     </div>
   `;
 }
@@ -1213,17 +1282,18 @@ function renderControlDeck(): string {
     def.policy_mode === 'auto'
       ? '当前：自适应模式（由每次对话指令或 Codex 配置决定）'
       : `下次任务${def.policy_mode === 'strict' ? '将强制锁定' : '将优先使用'}：模型=${def.model || caps.active?.model || 'default'} · 强度=${def.reasoning_effort || caps.active?.model_reasoning_effort || 'default'}`;
+  const policySummary = `策略: ${def.policy_mode} · ${def.reasoning_effort || caps.active?.model_reasoning_effort || 'auto'} · ${def.model || caps.active?.model || 'default'}`;
 
   return `
-    <div class="card">
-      <div class="card-title">
-        <span class="card-title-main">模型与思考强度控制栏（发起前设置即时生效）</span>
-        <span class="badge badge-${def.policy_mode === 'strict' ? 'running' : 'completed'}">${esc(def.policy_mode)}</span>
+    <div class="card control-deck">
+      <div class="deck-strip">
+        <div class="deck-quick-controls">
+          <span class="deck-policy" title="${esc(policySummary)}">${esc(policySummary)}</span>
+          <div class="effort-pills">${quickPills}</div>
+        </div>
+        <button type="button" id="btn-deck-toggle" class="btn btn-pill" aria-expanded="${showControlDetails}" aria-controls="deck-details">${showControlDetails ? '收起设置 ▴' : '模型/线路设置 ▾'}</button>
       </div>
-      <div class="effort-pills">
-        <span class="effort-pills-label">一键强度:</span>
-        ${quickPills}
-      </div>
+      ${showControlDetails ? `<div id="deck-details" class="deck-details">
       <div class="deck-grid">
         <div class="deck-field">
           <label for="deck-mode">策略模式</label>
@@ -1246,6 +1316,7 @@ function renderControlDeck(): string {
         </div>
       </div>
       <div class="deck-summary">${esc(effectiveNote)}</div>
+      </div>` : ''}
     </div>
   `;
 }
@@ -1275,8 +1346,8 @@ function render(force = false): void {
   const jobs = snapshot.jobs || [];
   const stats = snapshot.session_stats;
   const sessionBtnLabel = stats
-    ? `历史 (${stats.active_count}${stats.archived_count ? `/${stats.total_count}` : ''})`
-    : `历史 (${jobs.length})`;
+    ? `线程/历史 (${stats.active_count}${stats.archived_count ? `/${stats.total_count}` : ''})`
+    : `线程/历史 (${jobs.length})`;
   const caps = app.getHostCapabilities();
   const canMessage = Boolean(caps?.message);
 
@@ -1290,6 +1361,15 @@ function render(force = false): void {
     .join('');
 
   const scopeLabel = pinnedConversationId || pinnedRootConversationId;
+  const conversations = snapshot.conversations || [];
+  const activeConversationKey = pinnedRootConversationId || pinnedConversationId;
+  const conversationOptions = conversations.map((conversation) => {
+    const live = conversation.live_running_count ? `🔴${conversation.live_running_count}/` : '';
+    return `<option value="${esc(conversation.conversation_key)}" ${conversation.conversation_key === activeConversationKey ? 'selected' : ''}>💬 ${esc(conversation.label)} (${live}${conversation.job_count})</option>`;
+  }).join('');
+  const pinnedConversationOption = activeConversationKey && !conversations.some((item) => item.conversation_key === activeConversationKey)
+    ? `<option value="${esc(activeConversationKey)}" selected>💬 本对话 (${esc(clipChars(activeConversationKey, 8))})</option>`
+    : '';
   const activeWs = activeWorkspaceCwd() || '';
   const wsOptions = knownWorkspaces.length
     ? knownWorkspaces
@@ -1302,11 +1382,12 @@ function render(force = false): void {
   const renderScopeBar = () => `
     <div class="scope-bar">
       <div class="controls">
-        <span class="effort-pills-label">视图范围:</span>
-        <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'conversation' ? 'btn-active' : ''}" data-scope="conversation" ${scopeLabel ? '' : 'disabled title="当前入口未绑定具体对话 ID（请从具体对话调用 codex_monitor，或使用工作区/全部视图）"'}>本对话${scopeLabel ? ` (${esc(clipChars(scopeLabel, 8))})` : ''}</button>
-        <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'workspace' ? 'btn-active' : ''}" data-scope="workspace">本工作区</button>
-        ${scopeMode === 'workspace' || knownWorkspaces.length > 1 ? `<select id="scope-workspace-select" class="select scope-ws-select" title="${esc(activeWs)}">${wsOptions}</select>` : ''}
+        <span class="effort-pills-label">视图:</span>
+        <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'conversation' ? 'btn-active' : ''}" data-scope="conversation" ${scopeLabel || conversations.length ? '' : 'disabled'}>本对话${scopeLabel ? ` (${esc(scopeLabel === '__unscoped__' ? '早期' : clipChars(scopeLabel, 8))})` : ''}</button>
+        <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'workspace' ? 'btn-active' : ''}" data-scope="workspace">按项目</button>
         <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'all' ? 'btn-active' : ''}" data-scope="all">全部 (${stats?.active_count ?? jobs.length})</button>
+        ${scopeMode === 'conversation' && conversations.length ? `<select id="scope-conversation-select" class="select scope-ws-select" aria-label="Antigravity 对话">${pinnedConversationOption}${conversationOptions}</select>` : ''}
+        ${scopeMode === 'workspace' ? `<select id="scope-workspace-select" class="select scope-ws-select" aria-label="项目目录" title="${esc(activeWs)}">${wsOptions}</select>` : ''}
       </div>
     </div>
   `;
@@ -1326,7 +1407,7 @@ function render(force = false): void {
         ${renderSessionManager(jobs)}
         ${statusNotice ? `<div class="muted">${esc(statusNotice)}</div>` : ''}
         <div class="card">
-          <div class="muted">当前作用域下暂无记录（可切换上方“本工作区 / 全部”，或在“历史”中开启“含归档”找回）。</div>
+          <div class="muted">当前作用域下暂无记录（可切换上方“本对话 / 按项目 / 全部”，或在“线程/历史”中开启“含归档”找回）。</div>
         </div>
       </div>
     `;
@@ -1720,6 +1801,16 @@ function bindSessionHandlers(
     confirmActionKey = null;
     render(true);
   });
+  const retentionDetails = document.querySelector<HTMLDetailsElement>('.retention-details');
+  retentionDetails?.addEventListener('toggle', () => {
+    retentionExpanded = retentionDetails.open;
+  });
+  document.querySelectorAll<HTMLButtonElement>('.btn-ses-conversation').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.convKey;
+      if (key) selectConversation(key);
+    });
+  });
 
   const searchEl = document.getElementById('session-search') as HTMLInputElement | null;
   if (searchEl) {
@@ -1849,6 +1940,12 @@ function bindScopeHandlers(): void {
     btn.addEventListener('click', () => {
       const next = btn.dataset.scope as ScopeMode | undefined;
       if (!next) return;
+      if (next === 'conversation' && !pinnedConversationId && !pinnedRootConversationId) {
+        const conversations = snapshot.conversations || [];
+        const conversation = conversations.find((item) => item.conversation_key !== '__unscoped__') || conversations[0];
+        if (conversation) selectConversation(conversation.conversation_key);
+        return;
+      }
       scopeMode = next;
       manualScopeOverride = true;
       manualWorkspaceOverride = false;
@@ -1856,6 +1953,9 @@ function bindScopeHandlers(): void {
       autoFollow = true;
       void refreshSnapshot(undefined, true);
     });
+  });
+  document.getElementById('scope-conversation-select')?.addEventListener('change', (e) => {
+    selectConversation((e.target as HTMLSelectElement).value);
   });
   document.getElementById('scope-workspace-select')?.addEventListener('change', (e) => {
     const val = (e.target as HTMLSelectElement).value;
@@ -1869,14 +1969,19 @@ function bindScopeHandlers(): void {
 }
 
 function bindDeckHandlers(): void {
+  document.getElementById('btn-deck-toggle')?.addEventListener('click', () => {
+    showControlDetails = !showControlDetails;
+    render();
+  });
   const getDeckValues = () => {
-    const mode = ((document.getElementById('deck-mode') as HTMLSelectElement | null)?.value || 'auto') as
+    const defaults = snapshot.defaults;
+    const mode = ((document.getElementById('deck-mode') as HTMLSelectElement | null)?.value ?? defaults?.policy_mode ?? 'auto') as
       | 'auto'
       | 'fallback'
       | 'strict';
-    const effort = (document.getElementById('deck-effort') as HTMLSelectElement | null)?.value || '';
-    const model = (document.getElementById('deck-model') as HTMLSelectElement | null)?.value || '';
-    const provider = (document.getElementById('deck-provider') as HTMLSelectElement | null)?.value || '';
+    const effort = (document.getElementById('deck-effort') as HTMLSelectElement | null)?.value ?? defaults?.reasoning_effort ?? '';
+    const model = (document.getElementById('deck-model') as HTMLSelectElement | null)?.value ?? defaults?.model ?? '';
+    const provider = (document.getElementById('deck-provider') as HTMLSelectElement | null)?.value ?? defaults?.provider_name ?? '';
     return { mode, effort, model, provider };
   };
 
