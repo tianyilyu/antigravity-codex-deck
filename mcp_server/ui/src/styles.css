@@ -158,6 +158,13 @@ input {
   opacity: 0.4;
 }
 
+.scope-ws-select {
+  max-width: 170px;
+  padding: 2px 6px;
+  font-size: 11px;
+  border-radius: 999px;
+}
+
 .deck-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));

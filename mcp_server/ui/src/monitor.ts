@@ -146,6 +146,8 @@ interface MonitorSnapshot {
   scope?: ScopeMode;
   scope_conversation_id?: string | null;
   scope_root_conversation_id?: string | null;
+  scope_workspace_cwd?: string | null;
+  workspaces?: string[];
 }
 
 type FilterMode = 'key' | 'all' | 'reasoning' | 'errors';
@@ -165,6 +167,7 @@ let scopeInitialized = false;
 let pinnedConversationId: string | null = null;
 let pinnedRootConversationId: string | null = null;
 let pinnedWorkspaceCwd: string | null = null;
+let knownWorkspaces: string[] = [];
 let autoFollow = true;
 let showFleetAll = false;
 let showSessionManager = false;
@@ -457,6 +460,8 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
     scopeMode,
     pinnedConversationId || '',
     pinnedRootConversationId || '',
+    pinnedWorkspaceCwd || '',
+    knownWorkspaces.join(','),
     showFleetAll,
     statusNotice,
   ].join('#');
@@ -506,8 +511,23 @@ function pruneExpandedSet(target: Set<string>, activeJobId: string | null | unde
   }
 }
 
+function syncKnownWorkspaces(snap: MonitorSnapshot): void {
+  const seen = new Set<string>(knownWorkspaces);
+  if (snap.scope_workspace_cwd) seen.add(snap.scope_workspace_cwd);
+  for (const ws of snap.workspaces || []) {
+    if (ws) seen.add(ws);
+  }
+  for (const j of snap.jobs || []) {
+    if (j.cwd) seen.add(j.cwd);
+  }
+  if (snap.selected_job?.cwd) seen.add(snap.selected_job.cwd);
+  knownWorkspaces = Array.from(seen);
+}
+
 function activeWorkspaceCwd(): string | undefined {
-  return pinnedWorkspaceCwd || snapshot.selected_job?.cwd || snapshot.jobs?.find((j) => j.cwd)?.cwd || undefined;
+  if (pinnedWorkspaceCwd) return pinnedWorkspaceCwd;
+  if (snapshot.scope_workspace_cwd) return snapshot.scope_workspace_cwd;
+  return knownWorkspaces[0] || undefined;
 }
 
 function appendScopeArgs(args: Record<string, unknown>): void {
@@ -550,9 +570,10 @@ async function callMonitorTool(name: string, args: Record<string, unknown>) {
 }
 
 function capturePinnedScope(snap: MonitorSnapshot): void {
+  syncKnownWorkspaces(snap);
   if (snap.scope_conversation_id) pinnedConversationId = snap.scope_conversation_id;
   if (snap.scope_root_conversation_id) pinnedRootConversationId = snap.scope_root_conversation_id;
-  if (snap.selected_job?.cwd && !pinnedWorkspaceCwd) pinnedWorkspaceCwd = snap.selected_job.cwd;
+  if (snap.scope_workspace_cwd) pinnedWorkspaceCwd = snap.scope_workspace_cwd;
   if (!scopeInitialized) {
     if (snap.scope === 'conversation' || snap.scope === 'workspace' || snap.scope === 'all') {
       scopeMode = snap.scope;
@@ -593,7 +614,10 @@ async function refreshSnapshot(jobId?: string, forceRender = false): Promise<voi
     const res = await callMonitorTool('codex_monitor_snapshot', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
-      if (snapshot.selected_job?.cwd) pinnedWorkspaceCwd = snapshot.selected_job.cwd;
+      syncKnownWorkspaces(snapshot);
+      if (!pinnedWorkspaceCwd && snapshot.scope_workspace_cwd) {
+        pinnedWorkspaceCwd = snapshot.scope_workspace_cwd;
+      }
       pruneExpandedSet(expandedSteps, snapshot.selected_job_id);
       pruneExpandedSet(expandedDiffs, snapshot.selected_job_id);
       pruneExpandedSet(expandedSubagents, snapshot.selected_job_id);
@@ -1137,12 +1161,22 @@ function render(force = false): void {
     .join('');
 
   const scopeLabel = pinnedConversationId || pinnedRootConversationId;
+  const activeWs = activeWorkspaceCwd() || '';
+  const wsOptions = knownWorkspaces.length
+    ? knownWorkspaces
+        .map((ws) => {
+          const base = ws.split('/').filter(Boolean).pop() || ws;
+          return `<option value="${esc(ws)}" ${ws === activeWs ? 'selected' : ''} title="${esc(ws)}">📁 ${esc(base)}</option>`;
+        })
+        .join('')
+    : '<option value="">未检测到项目目录</option>';
   const renderScopeBar = () => `
     <div class="scope-bar">
       <div class="controls">
         <span class="effort-pills-label">视图范围:</span>
         <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'conversation' ? 'btn-active' : ''}" data-scope="conversation" ${scopeLabel ? '' : 'disabled title="当前入口未绑定具体对话 ID（请从具体对话调用 codex_monitor，或使用工作区/全部视图）"'}>本对话${scopeLabel ? ` (${esc(clipChars(scopeLabel, 8))})` : ''}</button>
         <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'workspace' ? 'btn-active' : ''}" data-scope="workspace">本工作区</button>
+        ${scopeMode === 'workspace' || knownWorkspaces.length > 1 ? `<select id="scope-workspace-select" class="select scope-ws-select" title="${esc(activeWs)}">${wsOptions}</select>` : ''}
         <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'all' ? 'btn-active' : ''}" data-scope="all">全部 (${stats?.active_count ?? jobs.length})</button>
       </div>
     </div>
@@ -1672,9 +1706,19 @@ function bindScopeHandlers(): void {
       const next = btn.dataset.scope as ScopeMode | undefined;
       if (!next || next === scopeMode) return;
       scopeMode = next;
+      if (next === 'workspace' && !pinnedWorkspaceCwd && knownWorkspaces.length) {
+        pinnedWorkspaceCwd = snapshot.scope_workspace_cwd || knownWorkspaces[0];
+      }
       autoFollow = true;
       void refreshSnapshot(undefined, true);
     });
+  });
+  document.getElementById('scope-workspace-select')?.addEventListener('change', (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    pinnedWorkspaceCwd = val || null;
+    scopeMode = 'workspace';
+    autoFollow = true;
+    void refreshSnapshot(undefined, true);
   });
 }
 

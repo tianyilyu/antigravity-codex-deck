@@ -1950,9 +1950,9 @@ def _filter_and_sort_summaries(
                 root_conversation_id=root_conversation_id,
             )
         ]
-    elif scope == "workspace" or (scope is None and cwd_filter):
+    elif scope == "workspace":
         base = _normalize_cwd_filter(cwd_filter)
-        items = [item for item in items if _matches_cwd(item, base)]
+        items = [item for item in items if _matches_cwd(item, base)] if base is not None else []
     elif scope is None and (conversation_id or root_conversation_id):
         items = [
             item
@@ -2236,8 +2236,22 @@ def get_monitor_snapshot(
         ]
         _enrich_changed_files_from_rollout(selected)
         _attach_rollout_subagents(selected)
+    latest_by_cwd: dict[str, float] = {}
+    for summary in all_summaries:
+        raw_cwd = summary.get("cwd")
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            norm_cwd = str(Path(raw_cwd).expanduser().resolve())
+            ts_val = _started_at_value(summary)
+            if ts_val >= latest_by_cwd.get(norm_cwd, -1.0):
+                latest_by_cwd[norm_cwd] = ts_val
+    workspaces = [p for p, _ in sorted(latest_by_cwd.items(), key=lambda kv: kv[1], reverse=True)]
+    norm_scope_cwd = (
+        str(Path(cwd_filter).expanduser().resolve())
+        if isinstance(cwd_filter, str) and cwd_filter.strip()
+        else None
+    )
     resolved_scope = scope or (
-        "conversation" if (conversation_id or root_conversation_id) else ("workspace" if cwd_filter else "all")
+        "conversation" if (conversation_id or root_conversation_id) else ("workspace" if norm_scope_cwd else "all")
     )
     return {
         "jobs": jobs,
@@ -2247,4 +2261,6 @@ def get_monitor_snapshot(
         "scope": resolved_scope,
         "scope_conversation_id": conversation_id,
         "scope_root_conversation_id": root_conversation_id,
+        "scope_workspace_cwd": norm_scope_cwd,
+        "workspaces": workspaces,
     }

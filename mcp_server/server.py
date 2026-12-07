@@ -19,6 +19,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote, urlparse
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent
@@ -465,6 +466,38 @@ def _resolve_conversation_context(
     return conv_id, parent_conv_id, root_conv_id
 
 
+async def _resolve_workspace_cwd(
+    ctx: Context | None,
+    cwd_filter: str | None = None,
+) -> str | None:
+    if isinstance(cwd_filter, str) and cwd_filter.strip():
+        return cwd_filter.strip()
+    meta = _extract_meta_dict(ctx)
+    for key in ("antigravity.google/cwd", "cwd"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    roots_meta = meta.get("antigravity.google/workspace_roots") or meta.get("workspace_roots")
+    if isinstance(roots_meta, list) and roots_meta and isinstance(roots_meta[0], str) and roots_meta[0].strip():
+        return roots_meta[0].strip()
+    session = getattr(ctx, "session", None) if ctx is not None else None
+    list_roots = getattr(session, "list_roots", None)
+    if callable(list_roots):
+        try:
+            roots_res = await asyncio.wait_for(list_roots(), timeout=0.35)
+            roots = getattr(roots_res, "roots", None) or []
+            for root_item in roots:
+                uri = str(getattr(root_item, "uri", "") or "")
+                parsed = urlparse(uri)
+                if parsed.scheme == "file" and parsed.path:
+                    local_path = unquote(parsed.path)
+                    if Path(local_path).is_dir():
+                        return local_path
+        except Exception:
+            pass
+    return None
+
+
 def _collect_capabilities_cached() -> dict:
     cache_key = (
         str(CODEX_HOME_DIR),
@@ -541,10 +574,11 @@ async def codex_monitor(
         conversation_id=conversation_id,
         root_conversation_id=root_conversation_id,
     )
+    resolved_cwd = await _resolve_workspace_cwd(ctx, cwd_filter)
     snap = _with_app_metadata(
         get_monitor_snapshot(
             job_id=job_id,
-            cwd_filter=cwd_filter,
+            cwd_filter=resolved_cwd,
             conversation_id=conv_id,
             root_conversation_id=root_conv_id,
             scope=scope,
@@ -574,11 +608,12 @@ async def codex_monitor_snapshot(
         conversation_id=conversation_id,
         root_conversation_id=root_conversation_id,
     )
+    resolved_cwd = await _resolve_workspace_cwd(ctx, cwd_filter) if scope == "workspace" or cwd_filter else None
     snap = _with_app_metadata(
         get_monitor_snapshot(
             job_id=job_id,
             include_archived=include_archived,
-            cwd_filter=cwd_filter,
+            cwd_filter=resolved_cwd,
             search=search,
             limit=limit,
             conversation_id=conv_id,

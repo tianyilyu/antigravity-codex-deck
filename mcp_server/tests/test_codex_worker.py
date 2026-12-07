@@ -1346,6 +1346,27 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         snap_all = runner.get_monitor_snapshot(scope="all")
         self.assertEqual(len(snap_all["jobs"]), 3)
+        self.assertIn(str(Path("/tmp").resolve()), snap_all["workspaces"])
+
+        snap_ws_empty = runner.get_monitor_snapshot(scope="workspace", cwd_filter=None)
+        self.assertEqual(snap_ws_empty["jobs"], [])
+
+        class _FakeRoot:
+            def __init__(self, uri: str) -> None:
+                self.uri = uri
+
+        class _FakeSession:
+            async def list_roots(self):
+                return type("RootsRes", (), {"roots": [_FakeRoot("file:///tmp")]})()
+
+        fake_ctx.session = _FakeSession()
+        with mock.patch.object(server, "_with_app_metadata", side_effect=lambda payload: payload):
+            snap_ws_roots = await server.codex_monitor_snapshot(scope="workspace", ctx=fake_ctx)
+        self.assertEqual(
+            Path(snap_ws_roots.structured_content["scope_workspace_cwd"]).resolve(),
+            Path("/tmp").resolve(),
+        )
+        self.assertEqual(len(snap_ws_roots.structured_content["jobs"]), 3)
 
         inherited = runner.lookup_thread_conversation("thread_conv_a_123")
         self.assertEqual(inherited["conversation_id"], "conv-a")
