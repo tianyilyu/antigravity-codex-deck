@@ -2334,6 +2334,30 @@ def get_monitor_snapshot(
         if isinstance(cwd_filter, str) and cwd_filter.strip()
         else None
     )
+    if norm_scope_cwd and norm_scope_cwd not in workspaces:
+        workspaces.insert(0, norm_scope_cwd)
+    home = Path.home().resolve()
+    skip_parents = {
+        home,
+        home / "Desktop",
+        home / "Documents",
+        home / "Downloads",
+        Path("/"),
+        Path("/tmp"),
+        Path("/var"),
+        Path("/private/tmp"),
+        Path("/private/var"),
+    }
+    parent_counts: dict[Path, int] = {}
+    for ws in list(workspaces):
+        parent = Path(ws).parent
+        if parent in skip_parents or len(parent.parts) < 4 or str(parent).startswith(("/private/var", "/var/folders")):
+            continue
+        parent_counts[parent] = parent_counts.get(parent, 0) + 1
+    for parent, count in parent_counts.items():
+        p_str = str(parent)
+        if count >= 2 and p_str not in workspaces:
+            workspaces.append(p_str)
     resolved_scope = scope or (
         "conversation" if (conversation_id or root_conversation_id) else ("workspace" if norm_scope_cwd else "all")
     )

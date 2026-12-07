@@ -280,10 +280,11 @@ function renderMarkdown(raw: string, baseCwd?: string): string {
   if (!text) return '';
   const normalized = normalizeUnclosedFences(text);
   const renderer = new Renderer();
-  const baseTable = renderer.table.bind(renderer);
 
   renderer.html = ({ text: htmlText }: Tokens.HTML | Tokens.Tag) => esc(htmlText);
-  renderer.table = (token: Tokens.Table) => `<div class="md-table-wrap">${baseTable(token)}</div>`;
+  renderer.table = function (this: Renderer, token: Tokens.Table): string {
+    return `<div class="md-table-wrap">${Renderer.prototype.table.call(this, token)}</div>`;
+  };
   renderer.image = ({ href, text: alt }: Tokens.Image) =>
     `<span class="md-img-alt">[image: ${esc(alt || href)}]</span>`;
   renderer.link = function (this: Renderer, { href, title, tokens }: Tokens.Link): string {
@@ -301,12 +302,16 @@ function renderMarkdown(raw: string, baseCwd?: string): string {
     return `<span>${labelHtml}</span>`;
   };
 
-  const md = new Marked({
-    gfm: true,
-    breaks: false,
-    renderer,
-  });
-  return String(md.parse(normalized));
+  try {
+    const md = new Marked({
+      gfm: true,
+      breaks: false,
+      renderer,
+    });
+    return String(md.parse(normalized));
+  } catch {
+    return `<pre>${esc(normalized)}</pre>`;
+  }
 }
 
 function renderColoredDiff(patch: string): string {
@@ -525,6 +530,28 @@ function formatWorkspaceLabel(ws: string, allWorkspaces: string[]): string {
   return parent ? `${base} (${parent})` : ws;
 }
 
+function appendSharedParentWorkspaces(list: string[]): string[] {
+  const result = [...list];
+  const seen = new Set(result);
+  const childCounts = new Map<string, number>();
+  for (const ws of result) {
+    const parts = ws.split('/').filter(Boolean);
+    if (parts.length < 4) continue;
+    const parent = `/${parts.slice(0, -1).join('/')}`;
+    const parentName = parts[parts.length - 2];
+    if (['Desktop', 'Documents', 'Downloads', 'Library', 'tmp', 'var', 'private'].includes(parentName)) continue;
+    if (parent.startsWith('/private/var') || parent.startsWith('/var/folders')) continue;
+    childCounts.set(parent, (childCounts.get(parent) || 0) + 1);
+  }
+  for (const [parent, count] of childCounts.entries()) {
+    if (count >= 2 && !seen.has(parent)) {
+      seen.add(parent);
+      result.push(parent);
+    }
+  }
+  return result;
+}
+
 function syncKnownWorkspaces(snap: MonitorSnapshot): void {
   if (snap.workspaces && snap.workspaces.length) {
     const ordered = new Set<string>();
@@ -532,7 +559,7 @@ function syncKnownWorkspaces(snap: MonitorSnapshot): void {
     for (const ws of snap.workspaces) {
       if (ws) ordered.add(ws);
     }
-    knownWorkspaces = Array.from(ordered);
+    knownWorkspaces = appendSharedParentWorkspaces(Array.from(ordered));
     return;
   }
   const seen = new Set<string>(knownWorkspaces);
@@ -545,7 +572,7 @@ function syncKnownWorkspaces(snap: MonitorSnapshot): void {
   else if (snap.selected_job?.cwd && !/\/\.codex\/worktrees\/[^/]+\//.test(snap.selected_job.cwd)) {
     seen.add(snap.selected_job.cwd);
   }
-  knownWorkspaces = Array.from(seen);
+  knownWorkspaces = appendSharedParentWorkspaces(Array.from(seen));
 }
 
 function activeWorkspaceCwd(): string | undefined {

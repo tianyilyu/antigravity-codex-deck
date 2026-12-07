@@ -1415,6 +1415,11 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(Path(snap["workspaces"][0]).resolve(), repo.resolve())
             self.assertEqual({j["job_id"] for j in snap["jobs"]}, {j_main["job_id"], j_wt["job_id"], j_pruned["job_id"]})
 
+            custom_ws = root / "empty_parent_project"
+            custom_ws.mkdir()
+            snap_custom = runner.get_monitor_snapshot(scope="workspace", cwd_filter=str(custom_ws))
+            self.assertIn(str(custom_ws.resolve()), snap_custom["workspaces"])
+
     def test_v23_memory_eviction_lru_caps_orphan_flag_and_concurrency_limit(self) -> None:
         now = 1700000000.0
         created_ids: list[str] = []
