@@ -10,12 +10,12 @@
 
 1. **彻底摆脱 GPT“不是……而是……”防御性废话与长篇套话**：人类只与 Gemini 用自然语言对齐方案；Codex 退居后台沙箱以确定性工程师指令运行，只负责改代码、跑测试、修报错，并返回精简事实摘要。
 2. **非阻塞多代理 Fleet + 突破 3 分钟 MCP 超时**：`codex_start` 与异步续跑 `codex_reply_start` 均支持**不限时后台执行**（默认 `timeout_sec=0`），并配合 `codex_wait_any` 与 Antigravity 原生 `invoke_subagent` 异步托管，让主对话始终保持可打断、可随时增派的状态。
-3. **双层透明监控（外层 Fleet + 内层 Codex 动态子代理 + 全工作区行级 Diff）**：打开右侧边栏或左侧全局视图中的 **Codex Monitor**，可实时查看：
-   * 多路并发 **Fleet 协作总览卡片**（角色、状态、最新动作、`+新增/-删除` 行数、一键聚焦与中止）与 Codex 内部 `spawn_agent` 动态派生的**子代理树状轨迹**；
-   * 完整派单 Prompt 与任务标题、可筛选时间线（思考、命令与输出、文件变更、报错）；
-   * **Git 与非 Git 目录均支持的行级 Diff**（Git 仓库通过工作区/父仓采集，非 Git 目录直接由 Codex rollout 日志提取 `FileChange`）；
-   * 一键 **`Open`** 跳转文件、一键 **`Stop`** 中止进程、**`通知 Gemini` / `中断并纠偏 Codex`** 双通道指令框，以及可折叠的 **历史与会话管理抽屉**（支持 `★` 置顶保护、改名、归档、安全删除、按项目 `cwd` 与关键词过滤，以及可配置自动归档/清理保留策略）。
-4. **用控制栏一键按钮硬锁定模型与推理强度（告别玄学 Prompt）**：在 **Codex Monitor** 顶部既可使用**一键强度按钮**（`auto` | `low` | `medium` | `high` | `xhigh` | `max`，选中固定强度时自动切为 `strict` 锁定），也可精细调节 `Provider`、`Model` 与策略模式（`auto` / `fallback` / `strict`），持久化写入 `~/.codex/worker_defaults.json`（`0600`），由服务端通过 `-m` 与 `-c model_reasoning_effort=...` 硬性执行。
+3. **对话级隔离与全链路透明监控（外层 Fleet + 内层动态子代理 + 原生排版 + 行级 Diff）**：打开右侧边栏或左侧全局视图中的 **Codex Monitor**，可直接使用：
+   * **三段式视图隔离（`本对话` / `本工作区` / `全部`）**：从具体对话内打开时自动锁定展示当前对话及其子代理派发的任务（同时支持 `antigravity.google/*` `_meta` 探测与显式 `conversation_id` 透传），从左侧全局入口打开默认显示全部视图；
+   * 多路并发 **Fleet 协作总览卡片**与 Codex 内部 `spawn_agent` 动态派生的**子代理树状轨迹**；
+   * **原生级 Markdown 与命令行分层渲染**：完整支持 GFM 表格滚动、有序列表与代码块，本地文件链接自动渲染为可点击 **`📄 文件胶囊`**（自动剥离 `#L` 行号防二次编码），Shell 命令自动解包 `-lc` 壳并拆分命令行与退出码徽章；
+   * **Git 与非 Git 目录均支持的行级 Diff**、一键 **`Open` / `Stop` / `纠偏`** 与可折叠 **历史与会话管理抽屉**（支持 `★` 置顶保护、改名、归档、安全删除与自动保留策略）。
+4. **控制栏硬锁定 + 长时运行内存与生命周期加固**：顶部一键强度按钮（`auto` | `low` | `medium` | `high` | `xhigh` | `max`）与三模式服务端策略持久化于 `~/.codex/worker_defaults.json`（`0600`）；后台支持已完成任务内存淘汰、摘要与 rollout LRU 缓存、配置热变更感知缓存、前端 `app.onteardown` 轮询销毁、旧进程孤儿态识别与并发任务数保护（`CODEX_WORKER_MAX_CONCURRENT_JOBS`）。
 5. **开箱即用 + 可选 `cc-switch` 多中转站联动**：纯官方 `OPENAI_API_KEY` / `codex login` 用户零配置直接可用；如果你使用 [`cc-switch`](https://github.com/farion1231/cc-switch) 管理多条公益站/中转站线路，插件会自动发现全部线路并支持单次任务临时隔离切换。
 6. **单文件前端（运行时零 Node 依赖）**：前端通过 `@modelcontextprotocol/ext-apps` 与 `esbuild` 预打包为单个自包含 HTML（[monitor.html](mcp_server/ui/dist/monitor.html)），严格遵守 Antigravity 默认 `default-src 'none'` CSP；运行时仅需 Python（`uv`）。
 
@@ -79,12 +79,12 @@ cd antigravity-codex-deck
 | 工具 | 作用 |
 | :--- | :--- |
 | `codex_capabilities` | 探测当前 `config.toml`、模型列表、`available_efforts`、`worker_defaults`、可选 `cc-switch` 线路与 `/v1/models`。 |
-| `codex_start` | 后台异步启动 Codex（默认 `timeout_sec=0` 不限时，支持 `title`、`batch_id`、`role`、`worktree=True`），立即返回 `job_id`。 |
-| `codex_reply_start` | 基于既有 `thread_id` 后台异步续跑多轮对话（默认 `timeout_sec=0`，支持 `batch_id`、`role`、`parent_job_id`）。 |
+| `codex_start` | 后台异步启动 Codex（默认 `timeout_sec=0` 不限时，支持 `title`、`batch_id`、`role`、`worktree=True`、`conversation_id`），立即返回 `job_id`。 |
+| `codex_reply_start` | 基于既有 `thread_id` 后台异步续跑多轮对话（默认 `timeout_sec=0`，自动继承 `conversation_id`、`batch_id`、`role`、`parent_job_id`）。 |
 | `codex_wait` / `codex_wait_any` | 事件驱动等待单个任务完成（`codex_wait`）或并发 Fleet 批次中任一/全部任务完成（`codex_wait_any`）。 |
 | `codex_steer` | 安全中止运行中的任务（或接续已完成任务）并沿原 `thread_id` 注入纠偏指令，自动关联 `parent_job_id`。 |
 | `codex_status` | 按 `job_id` 查询精简实时进度、`changed_files` 与最终总结。 |
-| `codex_monitor` | 打开或刷新侧边栏 / 左侧全局 **Codex Monitor** 交互界面。 |
+| `codex_monitor` | 打开或刷新侧边栏 / 左侧全局 **Codex Monitor** 交互界面（支持按对话 / 工作区 / 全部隔离视图）。 |
 | `codex_run` | 同步执行短任务（默认 `timeout_sec=150`，附带 MCP 进度流）。 |
 | `codex_reply` | 同步续跑已有 `thread_id`（`timeout_sec=150`，适合 2 分钟内小追问）。 |
 | `codex_review` | 只读代码审查（未提交改动、分支 diff 或指定 commit）。 |

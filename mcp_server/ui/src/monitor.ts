@@ -69,7 +69,11 @@ interface JobSummary {
   batch_id?: string | null;
   role?: string | null;
   parent_job_id?: string | null;
+  conversation_id?: string | null;
+  parent_conversation_id?: string | null;
+  root_conversation_id?: string | null;
   worktree?: boolean;
+  orphaned?: boolean;
   latest_step?: string;
   total_added?: number | null;
   total_removed?: number | null;
@@ -139,9 +143,13 @@ interface MonitorSnapshot {
   capabilities?: CapabilitiesInfo;
   session_policy?: SessionPolicy;
   session_stats?: SessionStats;
+  scope?: ScopeMode;
+  scope_conversation_id?: string | null;
+  scope_root_conversation_id?: string | null;
 }
 
 type FilterMode = 'key' | 'all' | 'reasoning' | 'errors';
+type ScopeMode = 'conversation' | 'workspace' | 'all';
 
 const root = document.getElementById('app')!;
 const app = new App({ name: 'Codex Monitor', version: '1.1.0' });
@@ -152,6 +160,11 @@ let inFlight = false;
 let steerDraft = '';
 let statusNotice = '';
 let filterMode: FilterMode = 'all';
+let scopeMode: ScopeMode = 'all';
+let scopeInitialized = false;
+let pinnedConversationId: string | null = null;
+let pinnedRootConversationId: string | null = null;
+let pinnedWorkspaceCwd: string | null = null;
 let autoFollow = true;
 let showFleetAll = false;
 let showSessionManager = false;
@@ -165,6 +178,7 @@ let lastRenderSignature = '';
 const expandedSteps = new Set<string>();
 const expandedDiffs = new Set<string>();
 const expandedSubagents = new Set<string>();
+const MAX_EXPANDED_ITEMS = 150;
 
 function esc(value: unknown): string {
   return String(value ?? '')
@@ -440,6 +454,9 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
     (job.summary || '').length,
     (job.diff_preview || '').length,
     filterMode,
+    scopeMode,
+    pinnedConversationId || '',
+    pinnedRootConversationId || '',
     showFleetAll,
     statusNotice,
   ].join('#');
@@ -473,18 +490,90 @@ function filterEvents(events: FullEvent[]): FullEvent[] {
   });
 }
 
+function clearPollTimer(): void {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function pruneExpandedSet(target: Set<string>, activeJobId: string | null | undefined): void {
+  if (target.size <= MAX_EXPANDED_ITEMS) return;
+  const prefix = activeJobId ? `${activeJobId}:` : '';
+  for (const key of Array.from(target)) {
+    if (target.size <= MAX_EXPANDED_ITEMS) break;
+    if (!prefix || !key.startsWith(prefix)) target.delete(key);
+  }
+}
+
+function activeWorkspaceCwd(): string | undefined {
+  return pinnedWorkspaceCwd || snapshot.selected_job?.cwd || snapshot.jobs?.find((j) => j.cwd)?.cwd || undefined;
+}
+
+function appendScopeArgs(args: Record<string, unknown>): void {
+  const effectiveScope: ScopeMode =
+    scopeMode === 'conversation' && !pinnedConversationId && !pinnedRootConversationId ? 'all' : scopeMode;
+  args.scope = effectiveScope;
+  if (effectiveScope === 'conversation') {
+    if (pinnedConversationId) args.conversation_id = pinnedConversationId;
+    if (pinnedRootConversationId) args.root_conversation_id = pinnedRootConversationId;
+  } else if (effectiveScope === 'workspace') {
+    const ws = activeWorkspaceCwd();
+    if (ws && !('cwd_filter' in args)) args.cwd_filter = ws;
+  }
+}
+
+async function callMonitorTool(name: string, args: Record<string, unknown>) {
+  try {
+    const res = await app.callServerTool({ name, arguments: args });
+    if (!res.isError) return res;
+    const msg = JSON.stringify(res.content || '');
+    if (/unexpected keyword|extra_forbidden|validation error|scope|conversation_id/i.test(msg)) {
+      const legacyArgs = { ...args };
+      delete legacyArgs.scope;
+      delete legacyArgs.conversation_id;
+      delete legacyArgs.root_conversation_id;
+      return await app.callServerTool({ name, arguments: legacyArgs });
+    }
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/unexpected keyword|extra_forbidden|validation error|scope|conversation_id|-32602/i.test(msg)) {
+      const legacyArgs = { ...args };
+      delete legacyArgs.scope;
+      delete legacyArgs.conversation_id;
+      delete legacyArgs.root_conversation_id;
+      return await app.callServerTool({ name, arguments: legacyArgs });
+    }
+    throw err;
+  }
+}
+
+function capturePinnedScope(snap: MonitorSnapshot): void {
+  if (snap.scope_conversation_id) pinnedConversationId = snap.scope_conversation_id;
+  if (snap.scope_root_conversation_id) pinnedRootConversationId = snap.scope_root_conversation_id;
+  if (snap.selected_job?.cwd && !pinnedWorkspaceCwd) pinnedWorkspaceCwd = snap.selected_job.cwd;
+  if (!scopeInitialized) {
+    if (snap.scope === 'conversation' || snap.scope === 'workspace' || snap.scope === 'all') {
+      scopeMode = snap.scope;
+    } else if (pinnedConversationId || pinnedRootConversationId) {
+      scopeMode = 'conversation';
+    }
+    scopeInitialized = true;
+  }
+}
+
 function syncPolling(): void {
   const anyRunning =
-    snapshot.selected_job?.status === 'running' ||
-    (snapshot.jobs || []).some((j) => j.status === 'running');
+    (snapshot.selected_job?.status === 'running' && !snapshot.selected_job?.orphaned) ||
+    (snapshot.jobs || []).some((j) => j.status === 'running' && !j.orphaned);
 
   if (anyRunning && pollTimer === null) {
     pollTimer = window.setInterval(() => {
       void refreshSnapshot(snapshot.selected_job_id ?? undefined);
     }, 1500);
   } else if (!anyRunning && pollTimer !== null) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
+    clearPollTimer();
   }
 }
 
@@ -500,12 +589,14 @@ async function refreshSnapshot(jobId?: string, forceRender = false): Promise<voi
     const cwdFilt = activeCwdFilter();
     if (cwdFilt) args.cwd_filter = cwdFilt;
     if (sessionSearch.trim()) args.search = sessionSearch.trim();
-    const res = await app.callServerTool({
-      name: 'codex_monitor_snapshot',
-      arguments: args,
-    });
+    appendScopeArgs(args);
+    const res = await callMonitorTool('codex_monitor_snapshot', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
+      if (snapshot.selected_job?.cwd) pinnedWorkspaceCwd = snapshot.selected_job.cwd;
+      pruneExpandedSet(expandedSteps, snapshot.selected_job_id);
+      pruneExpandedSet(expandedDiffs, snapshot.selected_job_id);
+      pruneExpandedSet(expandedSubagents, snapshot.selected_job_id);
       render(forceRender);
       syncPolling();
     }
@@ -536,10 +627,8 @@ async function manageSessionsAction(
     const cwdFilt = activeCwdFilter();
     if (cwdFilt && !('cwd_filter' in args)) args.cwd_filter = cwdFilt;
     if (sessionSearch.trim() && !('search' in args)) args.search = sessionSearch.trim();
-    const res = await app.callServerTool({
-      name: 'codex_app_manage_sessions',
-      arguments: args,
-    });
+    appendScopeArgs(args);
+    const res = await callMonitorTool('codex_app_manage_sessions', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
       confirmActionKey = null;
@@ -604,10 +693,12 @@ async function cancelCurrentJob(jobId: string): Promise<void> {
   statusNotice = '正在中止 Codex 进程...';
   render(true);
   try {
-    const res = await app.callServerTool({
-      name: 'codex_app_cancel',
-      arguments: { job_id: jobId },
-    });
+    const args: Record<string, unknown> = {
+      job_id: jobId,
+      include_archived: sessionIncludeArchived,
+    };
+    appendScopeArgs(args);
+    const res = await callMonitorTool('codex_app_cancel', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
       statusNotice = `已中止任务 ${jobId}`;
@@ -627,10 +718,13 @@ async function steerCurrentJob(jobId: string, prompt: string): Promise<void> {
   statusNotice = '正在向 Codex 线程注入纠偏指令...';
   render(true);
   try {
-    const res = await app.callServerTool({
-      name: 'codex_app_steer',
-      arguments: { job_id: jobId, prompt },
-    });
+    const args: Record<string, unknown> = {
+      job_id: jobId,
+      prompt,
+      include_archived: sessionIncludeArchived,
+    };
+    appendScopeArgs(args);
+    const res = await callMonitorTool('codex_app_steer', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
       steerDraft = '';
@@ -1042,6 +1136,18 @@ function render(force = false): void {
     })
     .join('');
 
+  const scopeLabel = pinnedConversationId || pinnedRootConversationId;
+  const renderScopeBar = () => `
+    <div class="scope-bar">
+      <div class="controls">
+        <span class="effort-pills-label">视图范围:</span>
+        <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'conversation' ? 'btn-active' : ''}" data-scope="conversation" ${scopeLabel ? '' : 'disabled title="当前入口未绑定具体对话 ID（请从具体对话调用 codex_monitor，或使用工作区/全部视图）"'}>本对话${scopeLabel ? ` (${esc(clipChars(scopeLabel, 8))})` : ''}</button>
+        <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'workspace' ? 'btn-active' : ''}" data-scope="workspace">本工作区</button>
+        <button type="button" class="btn btn-pill scope-btn ${scopeMode === 'all' ? 'btn-active' : ''}" data-scope="all">全部 (${stats?.active_count ?? jobs.length})</button>
+      </div>
+    </div>
+  `;
+
   if (!job) {
     root.innerHTML = `
       <div class="shell">
@@ -1052,15 +1158,17 @@ function render(force = false): void {
             <button id="btn-refresh" class="btn">刷新</button>
           </div>
         </div>
+        ${renderScopeBar()}
         ${renderControlDeck()}
         ${renderSessionManager(jobs)}
         ${statusNotice ? `<div class="muted">${esc(statusNotice)}</div>` : ''}
         <div class="card">
-          <div class="muted">暂无可展示的活动记录（若记录已归档或被过滤，可在上方“历史”开关打开“含归档”找回）。</div>
+          <div class="muted">当前作用域下暂无记录（可切换上方“本工作区 / 全部”，或在“历史”中开启“含归档”找回）。</div>
         </div>
       </div>
     `;
     bindDeckHandlers();
+    bindScopeHandlers();
     bindSessionHandlers(focusedId, focusedSelStart, focusedSelEnd);
     document.getElementById('btn-refresh')?.addEventListener('click', () => void refreshSnapshot(undefined, true));
     return;
@@ -1151,16 +1259,18 @@ function render(force = false): void {
       <div class="topbar">
         <div class="title-row">
           <span>Codex Monitor</span>
-          <span class="badge badge-${esc(job.status)}">${esc(job.status)}</span>
+          <span class="badge badge-${esc(job.status)}">${esc(job.orphaned ? 'stale' : job.status)}</span>
         </div>
         <div class="controls">
           <select id="job-select" class="select">${jobOptions}</select>
           <button id="btn-session-toggle" class="btn ${showSessionManager ? 'btn-active' : ''}">${esc(sessionBtnLabel)}</button>
           <button id="btn-fleet-toggle" class="btn ${showFleetAll ? 'btn-active' : ''}">Fleet (${jobs.length})</button>
           <button id="btn-refresh" class="btn">刷新</button>
-          ${job.status === 'running' ? '<button id="btn-stop" class="btn btn-danger">Stop</button>' : ''}
+          ${job.status === 'running' && !job.orphaned ? '<button id="btn-stop" class="btn btn-danger">Stop</button>' : ''}
         </div>
       </div>
+
+      ${renderScopeBar()}
 
       ${renderControlDeck()}
 
@@ -1273,6 +1383,7 @@ function render(force = false): void {
   `;
 
   bindDeckHandlers();
+  bindScopeHandlers();
   bindSessionHandlers(focusedId, focusedSelStart, focusedSelEnd);
 
   const timelineEl = document.getElementById('timeline-box');
@@ -1555,6 +1666,18 @@ function bindSessionHandlers(
   });
 }
 
+function bindScopeHandlers(): void {
+  document.querySelectorAll<HTMLButtonElement>('.scope-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.scope as ScopeMode | undefined;
+      if (!next || next === scopeMode) return;
+      scopeMode = next;
+      autoFollow = true;
+      void refreshSnapshot(undefined, true);
+    });
+  });
+}
+
 function bindDeckHandlers(): void {
   const getDeckValues = () => {
     const mode = ((document.getElementById('deck-mode') as HTMLSelectElement | null)?.value || 'auto') as
@@ -1608,7 +1731,9 @@ app.ontoolinput = () => {
 app.ontoolresult = (result) => {
   statusNotice = '';
   if (result.structuredContent) {
-    snapshot = result.structuredContent as MonitorSnapshot;
+    const nextSnap = result.structuredContent as MonitorSnapshot;
+    capturePinnedScope(nextSnap);
+    snapshot = nextSnap;
     render(true);
     syncPolling();
   }
@@ -1621,6 +1746,15 @@ app.ontoolcancelled = () => {
 
 app.onhostcontextchanged = (ctx) => {
   applyThemeContext(ctx);
+};
+
+app.onteardown = async () => {
+  clearPollTimer();
+  inFlight = false;
+  expandedSteps.clear();
+  expandedDiffs.clear();
+  expandedSubagents.clear();
+  return {};
 };
 
 async function init(): Promise<void> {

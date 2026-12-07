@@ -113,6 +113,10 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         runner._PROCS.clear()
         runner._TASKS.clear()
         runner._SUMMARY_CACHE.clear()
+        runner._ROLLOUT_THREAD_CACHE.clear()
+        runner._ROLLOUT_STEPS_CACHE.clear()
+        server._CAPABILITIES_CACHE["key"] = None
+        server._CAPABILITIES_CACHE["payload"] = None
 
     def tearDown(self) -> None:
         runner.JOBS_DIR = self._orig_jobs_dir
@@ -1300,6 +1304,119 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             steps, summary, _ = runner._rollout_steps("019b1111-2222-3333-4444-555566667777", sessions)
             self.assertIn("\n- Line A\n- Line B", summary)
             self.assertEqual(steps[1]["meta"]["exit_code"], 0)
+
+    async def test_v23_conversation_scoping_meta_extraction_and_inheritance(self) -> None:
+        job_a = self._create_job(title="Chat A Main", cwd="/tmp")
+        job_a["conversation_id"] = "conv-a"
+        job_a["root_conversation_id"] = "conv-a"
+        job_a["thread_id"] = "thread_conv_a_123"
+        runner._persist_job(job_a)
+
+        job_sub = self._create_job(title="Chat A Subagent", cwd="/tmp")
+        job_sub["conversation_id"] = "conv-sub-1"
+        job_sub["parent_conversation_id"] = "conv-a"
+        job_sub["root_conversation_id"] = "conv-a"
+        runner._persist_job(job_sub)
+
+        job_b = self._create_job(title="Chat B Other", cwd="/tmp")
+        job_b["conversation_id"] = "conv-b"
+        job_b["root_conversation_id"] = "conv-b"
+        runner._persist_job(job_b)
+
+        fake_ctx = _FakeContext()
+        fake_ctx.request_context = type(
+            "ReqCtx",
+            (),
+            {"meta": {"antigravity.google/conversation_id": "conv-a", "antigravity.google/root_conversation_id": "conv-a"}},
+        )()
+
+        with mock.patch.object(server, "_with_app_metadata", side_effect=lambda payload: payload):
+            mon_a = await server.codex_monitor(ctx=fake_ctx)
+        ids_a = {j["job_id"] for j in mon_a.structured_content["jobs"]}
+        self.assertEqual(ids_a, {job_a["job_id"], job_sub["job_id"]})
+        self.assertEqual(mon_a.structured_content["scope"], "conversation")
+        self.assertEqual(mon_a.structured_content["scope_conversation_id"], "conv-a")
+
+        snap_sub = runner.get_monitor_snapshot(
+            conversation_id="conv-sub-1",
+            root_conversation_id="conv-a",
+            scope="conversation",
+        )
+        self.assertEqual([j["job_id"] for j in snap_sub["jobs"]], [job_sub["job_id"]])
+
+        snap_all = runner.get_monitor_snapshot(scope="all")
+        self.assertEqual(len(snap_all["jobs"]), 3)
+
+        inherited = runner.lookup_thread_conversation("thread_conv_a_123")
+        self.assertEqual(inherited["conversation_id"], "conv-a")
+        self.assertEqual(inherited["root_conversation_id"], "conv-a")
+
+    def test_v23_memory_eviction_lru_caps_orphan_flag_and_concurrency_limit(self) -> None:
+        now = 1700000000.0
+        created_ids: list[str] = []
+        with mock.patch.object(runner, "MAX_FINISHED_JOBS_IN_MEMORY", 3):
+            for idx in range(6):
+                job = self._create_job(title=f"Finished {idx}", started_at=now + idx)
+                job["finished_at"] = now + idx + 1
+                runner._persist_job(job)
+                created_ids.append(str(job["job_id"]))
+            running = self._create_job(title="Active Running", status="running", started_at=now + 100)
+            runner._persist_job(running)
+            runner._evict_finished_jobs_from_memory()
+
+            self.assertIn(str(running["job_id"]), runner._JOBS)
+            finished_remaining = [jid for jid in created_ids if jid in runner._JOBS]
+            self.assertEqual(finished_remaining, created_ids[-3:])
+            reloaded = runner._load_job_record(created_ids[0])
+            self.assertIsNotNone(reloaded)
+            self.assertEqual(reloaded["title"], "Finished 0")
+
+        orphan_id = "dead00000001"
+        orphan_path = runner.JOBS_DIR / f"{orphan_id}.json"
+        orphan_rec = {
+            "job_id": orphan_id,
+            "title": "Orphaned Job",
+            "status": "running",
+            "started_at": now,
+            "cwd": "/tmp",
+            "changed_files": [],
+            "recent_events": [],
+            "full_events": [],
+        }
+        orphan_path.write_text(json.dumps(orphan_rec), encoding="utf-8")
+        snap = runner.get_monitor_snapshot(job_id=orphan_id, scope="all")
+        self.assertTrue(snap["selected_job"]["orphaned"])
+
+        err_job: dict[str, list[str]] = {"errors": []}
+        for idx in range(runner.MAX_ERRORS + 15):
+            runner._append_job_error(err_job, f"err-{idx}")
+        self.assertEqual(len(err_job["errors"]), runner.MAX_ERRORS)
+        self.assertEqual(err_job["errors"][0], "err-15")
+
+        dummy_task = mock.MagicMock()
+        dummy_task.done.return_value = False
+        runner._TASKS["busy1"] = dummy_task
+        runner._TASKS["busy2"] = dummy_task
+        try:
+            with mock.patch.dict(runner.os.environ, {"CODEX_WORKER_MAX_CONCURRENT_JOBS": "2"}):
+                tmp_dir = tempfile.TemporaryDirectory()
+                res = runner.start_codex_background_job(
+                    tool="codex_start",
+                    args=["exec"],
+                    cwd=Path("/tmp"),
+                    stdin_text="hi",
+                    timeout_sec=0,
+                    include_git_status=False,
+                    model=None,
+                    reasoning_effort=None,
+                    provider_name=None,
+                    tmp_dir=tmp_dir,
+                )
+            self.assertFalse(res["ok"])
+            self.assertIn("Too many concurrent", res["error"])
+        finally:
+            runner._TASKS.pop("busy1", None)
+            runner._TASKS.pop("busy2", None)
 
 
 if __name__ == "__main__":

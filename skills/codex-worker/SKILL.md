@@ -51,6 +51,7 @@ when the user asks what models/intensities are available), call `codex_capabilit
 Antigravity renders MCP Tool Call arguments as raw JSON. To keep the main chat readable:
 1. **Present the plan in clean Markdown first** in your normal assistant message (or write a concise spec file in the workspace/scratch directory when the spec is long).
 2. **Keep the MCP `prompt` argument concise**: pass clear scope, target files (or spec file path), and exact verification command(s) instead of dumping a multi-thousand-character escaped essay into the tool call argument.
+3. **Preserve Per-Conversation Isolation in Codex Monitor**: When your system context exposes a `Conversation ID` (including inside spawned subagents), pass it as `conversation_id` (and `root_conversation_id` if operating under a parent chat) to `codex_start`, `codex_run`, `codex_reply_start`, `codex_review`, and `codex_monitor` so each Antigravity conversation opens its own isolated Codex timeline automatically.
 
 ## 4. Adaptive Orchestration: Non-Blocking Multi-Agent Fleet + Live `Codex Monitor`
 

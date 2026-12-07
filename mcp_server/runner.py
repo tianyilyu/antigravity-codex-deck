@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import OrderedDict, deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -59,13 +60,66 @@ MAX_DETAIL_CHARS = 4096
 MAX_DIFF_CHARS = 12000
 MAX_FILE_PATCH_CHARS = 6000
 MAX_PROMPT_CHARS = 16000
+MAX_ERRORS = 50
+MAX_RAW_TAIL_LINES = 120
+MAX_SUMMARY_CACHE_ENTRIES = 1000
+MAX_ROLLOUT_CACHE_ENTRIES = 256
+MAX_FINISHED_JOBS_IN_MEMORY = 16
+PERSIST_THROTTLE_SEC = 0.75
 _HUNK_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$")
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _PROCS: dict[str, asyncio.subprocess.Process] = {}
 _TASKS: dict[str, asyncio.Task[Any]] = {}
-_SUMMARY_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_SUMMARY_CACHE: OrderedDict[str, tuple[int, int, dict[str, Any]]] = OrderedDict()
+_ROLLOUT_THREAD_CACHE: OrderedDict[
+    tuple[str, str],
+    tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]], list[dict[str, Any]], list[str]],
+] = OrderedDict()
+_ROLLOUT_STEPS_CACHE: OrderedDict[
+    tuple[str, str],
+    tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]], str, str | None],
+] = OrderedDict()
 _RETENTION_MODES = {"keep_all", "auto_archive", "auto_prune"}
+
+
+def _max_concurrent_jobs() -> int:
+    raw = os.environ.get("CODEX_WORKER_MAX_CONCURRENT_JOBS", "12").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 12
+
+
+def _append_job_error(job: dict[str, Any], message: str) -> None:
+    clean = message.strip()
+    if not clean:
+        return
+    errors = job.setdefault("errors", [])
+    errors.append(clean)
+    if len(errors) > MAX_ERRORS:
+        del errors[: len(errors) - MAX_ERRORS]
+
+
+def _lru_set(cache: OrderedDict[Any, Any], key: Any, value: Any, max_entries: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_entries:
+        cache.popitem(last=False)
+
+
+def _evict_finished_jobs_from_memory() -> None:
+    """Keep running jobs and a bounded recent window of finished jobs in `_JOBS`."""
+    finished = [
+        (float(rec.get("finished_at") or rec.get("updated_at") or rec.get("started_at") or 0.0), jid)
+        for jid, rec in _JOBS.items()
+        if rec.get("status") != "running" and jid not in _PROCS and jid not in _TASKS
+    ]
+    if len(finished) <= MAX_FINISHED_JOBS_IN_MEMORY:
+        return
+    finished.sort(key=lambda item: item[0], reverse=True)
+    for _, old_id in finished[MAX_FINISHED_JOBS_IN_MEMORY:]:
+        _JOBS.pop(old_id, None)
 
 
 def is_deprecation_noise(msg: str) -> bool:
@@ -324,7 +378,11 @@ def _build_job_summary(item: dict[str, Any]) -> dict[str, Any]:
         "batch_id": item.get("batch_id"),
         "role": item.get("role"),
         "parent_job_id": item.get("parent_job_id"),
+        "conversation_id": item.get("conversation_id"),
+        "parent_conversation_id": item.get("parent_conversation_id"),
+        "root_conversation_id": item.get("root_conversation_id"),
         "worktree": item.get("worktree", False),
+        "orphaned": bool(item.get("status") == "running" and (not isinstance(job_id, str) or job_id not in _JOBS)),
         "latest_step": _truncate(str(latest_detail or ""), 100),
         "total_added": total_added,
         "total_removed": total_removed,
@@ -354,19 +412,29 @@ def _cache_job_summary(job: dict[str, Any]) -> None:
     except OSError:
         _SUMMARY_CACHE.pop(job_id, None)
         return
-    _SUMMARY_CACHE[job_id] = (stat.st_mtime_ns, stat.st_size, _build_job_summary(job))
+    _lru_set(
+        _SUMMARY_CACHE,
+        job_id,
+        (stat.st_mtime_ns, stat.st_size, _build_job_summary(job)),
+        MAX_SUMMARY_CACHE_ENTRIES,
+    )
 
 
-def _persist_job(job: dict[str, Any]) -> None:
+def _persist_job(job: dict[str, Any], *, force: bool = True) -> None:
+    now = time.monotonic()
+    last_persisted = float(job.get("_last_persisted_mono") or 0.0)
+    if not force and (now - last_persisted) < PERSIST_THROTTLE_SEC:
+        return
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(JOBS_DIR, 0o700)
-    payload = dict(job)
+    payload = {k: v for k, v in job.items() if not str(k).startswith("_")}
     payload["elapsed_sec"] = round(
         (payload.get("finished_at") or time.time()) - payload["started_at"], 2
     )
     _atomic_write(JOBS_DIR / f"{job['job_id']}.json", json.dumps(payload, ensure_ascii=False, indent=2))
     _atomic_write(JOBS_DIR / f"{job['job_id']}.md", _render_markdown_log(payload))
+    job["_last_persisted_mono"] = now
     _cache_job_summary(job)
 
 
@@ -428,12 +496,26 @@ def _new_job_record(
     batch_id: str | None = None,
     role: str | None = None,
     parent_job_id: str | None = None,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
     worktree: bool = False,
     sandbox: str = "workspace-write",
 ) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
     job_title = _derive_job_title(title, task_preview, tool)
+    norm_conv = conversation_id.strip() if isinstance(conversation_id, str) and conversation_id.strip() else None
+    norm_parent_conv = (
+        parent_conversation_id.strip()
+        if isinstance(parent_conversation_id, str) and parent_conversation_id.strip()
+        else None
+    )
+    norm_root_conv = (
+        root_conversation_id.strip()
+        if isinstance(root_conversation_id, str) and root_conversation_id.strip()
+        else (norm_conv if norm_parent_conv is None else None)
+    )
     job: dict[str, Any] = {
         "job_id": job_id,
         "title": job_title,
@@ -448,6 +530,9 @@ def _new_job_record(
         "batch_id": batch_id,
         "role": role,
         "parent_job_id": parent_job_id,
+        "conversation_id": norm_conv,
+        "parent_conversation_id": norm_parent_conv,
+        "root_conversation_id": norm_root_conv,
         "worktree": worktree,
         "sandbox": sandbox,
         "task_preview": _truncate(task_preview, MAX_PROMPT_CHARS, single_line=False) if task_preview else "",
@@ -659,6 +744,17 @@ def _find_rollout_paths(thread_id: str, sessions_dir: Path) -> list[Path]:
     return [path for _, path in rollout_paths]
 
 
+def _rollout_paths_signature(paths: list[Path]) -> tuple[tuple[str, int, int], ...]:
+    sig: list[tuple[str, int, int]] = []
+    for p in paths:
+        try:
+            st = p.stat()
+            sig.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    return tuple(sig)
+
+
 def _read_rollout_thread(
     thread_id: str, sessions_dir: Path, cwd: Path
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
@@ -666,6 +762,16 @@ def _read_rollout_thread(
     if not rollout_paths:
         return [], [], []
     cwd_root = cwd.resolve()
+    sig = _rollout_paths_signature(rollout_paths)
+    cache_key = (thread_id, str(cwd_root))
+    cached = _ROLLOUT_THREAD_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        _ROLLOUT_THREAD_CACHE.move_to_end(cache_key)
+        return (
+            [{**d, "hunks": list(d.get("hunks") or [])} for d in cached[1]],
+            [dict(a) for a in cached[2]],
+            list(cached[3]),
+        )
     collected: dict[str, dict[str, Any]] = {}
     activities: list[dict[str, Any]] = []
     spawn_task_names: list[str] = []
@@ -808,7 +914,19 @@ def _read_rollout_thread(
         if not activity.get("task_name") and started_idx < len(spawn_task_names):
             activity["task_name"] = spawn_task_names[started_idx]
         started_idx += 1
-    return list(collected.values()), activities, spawn_task_names
+    file_diffs = list(collected.values())
+    _lru_set(
+        _ROLLOUT_THREAD_CACHE,
+        cache_key,
+        (
+            sig,
+            [{**d, "hunks": list(d.get("hunks") or [])} for d in file_diffs],
+            [dict(a) for a in activities],
+            list(spawn_task_names),
+        ),
+        MAX_ROLLOUT_CACHE_ENTRIES,
+    )
+    return file_diffs, activities, spawn_task_names
 
 
 def _collect_rollout_file_diffs(
@@ -889,10 +1007,19 @@ def _normalize_rollout_item(raw_item: Any) -> dict[str, Any] | None:
 
 
 def _rollout_steps(thread_id: str, sessions_dir: Path) -> tuple[list[dict[str, Any]], str, str | None]:
+    rollout_paths = _find_rollout_paths(thread_id, sessions_dir)
+    if not rollout_paths:
+        return [], "", None
+    sig = _rollout_paths_signature(rollout_paths)
+    cache_key = (thread_id, str(sessions_dir.resolve()))
+    cached = _ROLLOUT_STEPS_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        _ROLLOUT_STEPS_CACHE.move_to_end(cache_key)
+        return ([dict(s) for s in cached[1]], cached[2], cached[3])
     steps: list[dict[str, Any]] = []
     summary = ""
     status: str | None = None
-    for rollout_path in _find_rollout_paths(thread_id, sessions_dir):
+    for rollout_path in rollout_paths:
         try:
             with rollout_path.open(encoding="utf-8", errors="replace") as stream:
                 for line in stream:
@@ -946,6 +1073,12 @@ def _rollout_steps(thread_id: str, sessions_dir: Path) -> tuple[list[dict[str, A
                         summary = full_detail
         except OSError:
             continue
+    _lru_set(
+        _ROLLOUT_STEPS_CACHE,
+        cache_key,
+        (sig, [dict(s) for s in steps], summary, status),
+        MAX_ROLLOUT_CACHE_ENTRIES,
+    )
     return steps, summary, status
 
 
@@ -1171,13 +1304,13 @@ async def _stream_codex_process(
     ctx: Any,
     timeout_sec: int,
 ) -> tuple[list[str], str, bool]:
-    raw_lines: list[str] = []
-    messages: list[str] = []
+    raw_lines: deque[str] = deque(maxlen=MAX_RAW_TAIL_LINES)
+    last_message = ""
     step_count = 0
     timed_out = False
 
     async def _consume_stdout() -> None:
-        nonlocal step_count
+        nonlocal step_count, last_message
         if proc.stdout is None:
             return
         while True:
@@ -1206,17 +1339,17 @@ async def _stream_codex_process(
                 if itype == "agent_message":
                     txt = (item.get("text") or "").strip()
                     if txt:
-                        messages.append(txt)
+                        last_message = txt
                 elif itype == "file_change":
                     _merge_file_change(job, cwd, item.get("changes") or item.get("files") or [])
                 elif itype == "error":
                     err_msg = (item.get("message") or "").strip()
                     if err_msg and not is_deprecation_noise(err_msg):
-                        job["errors"].append(err_msg)
+                        _append_job_error(job, err_msg)
             elif etype == "error":
                 err_msg = (event.get("message") or "").strip()
                 if err_msg and not is_deprecation_noise(err_msg):
-                    job["errors"].append(err_msg)
+                    _append_job_error(job, err_msg)
 
             extracted = _extract_event_details(event)
             if extracted is not None:
@@ -1240,7 +1373,8 @@ async def _stream_codex_process(
                 )
                 if len(job["full_events"]) > MAX_FULL_EVENTS:
                     job["full_events"] = job["full_events"][-MAX_FULL_EVENTS:]
-                _persist_job(job)
+                force_flush = kind in {"thread.started", "turn.started", "turn.completed", "error", "file.completed"}
+                _persist_job(job, force=force_flush)
                 await _emit_progress(ctx, step_count, f"[{kind}] {short_detail}")
 
     stderr_task = asyncio.create_task(_read_stderr(proc.stderr))
@@ -1259,8 +1393,8 @@ async def _stream_codex_process(
             await proc.wait()
 
     stderr_str = await stderr_task
-    job["summary"] = messages[-1] if messages else ""
-    return raw_lines, stderr_str, timed_out
+    job["summary"] = last_message
+    return list(raw_lines), stderr_str, timed_out
 
 
 async def execute_codex_job(
@@ -1280,6 +1414,9 @@ async def execute_codex_job(
     batch_id: str | None = None,
     role: str | None = None,
     parent_job_id: str | None = None,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
     worktree: bool = False,
     sandbox: str = "workspace-write",
     env: dict[str, str] | None = None,
@@ -1301,6 +1438,9 @@ async def execute_codex_job(
             batch_id=batch_id,
             role=role,
             parent_job_id=parent_job_id,
+            conversation_id=conversation_id,
+            parent_conversation_id=parent_conversation_id,
+            root_conversation_id=root_conversation_id,
             worktree=worktree,
             sandbox=sandbox,
         )
@@ -1309,6 +1449,9 @@ async def execute_codex_job(
             ("batch_id", batch_id),
             ("role", role),
             ("parent_job_id", parent_job_id),
+            ("conversation_id", conversation_id),
+            ("parent_conversation_id", parent_conversation_id),
+            ("root_conversation_id", root_conversation_id),
         ):
             job.setdefault(key, value)
             if job.get(key) is None and value is not None:
@@ -1319,9 +1462,10 @@ async def execute_codex_job(
     if not Path(CODEX_BIN).is_file():
         job["status"] = "failed"
         job["finished_at"] = time.time()
-        job["errors"].append(f"Codex binary not found at {CODEX_BIN}")
+        _append_job_error(job, f"Codex binary not found at {CODEX_BIN}")
         _persist_job(job)
         apply_session_retention()
+        _evict_finished_jobs_from_memory()
         if tmp_dir is not None:
             tmp_dir.cleanup()
         return {
@@ -1359,7 +1503,7 @@ async def execute_codex_job(
             pass
         elif timed_out:
             job["status"] = "timed_out"
-            job["errors"].append(f"Codex execution timed out after {timeout_sec}s")
+            _append_job_error(job, f"Codex execution timed out after {timeout_sec}s")
         elif proc.returncode == 0:
             job["status"] = "completed"
         else:
@@ -1426,6 +1570,7 @@ async def execute_codex_job(
         raise
     finally:
         _PROCS.pop(job["job_id"], None)
+        _evict_finished_jobs_from_memory()
         if tmp_dir is not None:
             tmp_dir.cleanup()
 
@@ -1447,12 +1592,24 @@ def start_codex_background_job(
     batch_id: str | None = None,
     role: str | None = None,
     parent_job_id: str | None = None,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
     worktree: bool = False,
     sandbox: str = "workspace-write",
     env: dict[str, str] | None = None,
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None,
 ) -> dict[str, Any]:
     """Launch a Codex execution job in the background and return its handle immediately."""
+    max_concurrent = _max_concurrent_jobs()
+    running_now = sum(1 for task in _TASKS.values() if not task.done())
+    if max_concurrent > 0 and running_now >= max_concurrent:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+        return {
+            "ok": False,
+            "error": f"Too many concurrent background Codex jobs ({running_now}/{max_concurrent}); wait or cancel a running job first.",
+        }
     job = _new_job_record(
         tool,
         cwd,
@@ -1465,6 +1622,9 @@ def start_codex_background_job(
         batch_id=batch_id,
         role=role,
         parent_job_id=parent_job_id,
+        conversation_id=conversation_id,
+        parent_conversation_id=parent_conversation_id,
+        root_conversation_id=root_conversation_id,
         worktree=worktree,
         sandbox=sandbox,
     )
@@ -1488,6 +1648,9 @@ def start_codex_background_job(
                 batch_id=batch_id,
                 role=role,
                 parent_job_id=parent_job_id,
+                conversation_id=conversation_id,
+                parent_conversation_id=parent_conversation_id,
+                root_conversation_id=root_conversation_id,
                 worktree=worktree,
                 sandbox=sandbox,
                 env=env,
@@ -1500,12 +1663,16 @@ def start_codex_background_job(
         except Exception as exc:  # noqa: BLE001
             job["status"] = "failed"
             job["finished_at"] = time.time()
-            job["errors"].append(str(exc))
+            _append_job_error(job, str(exc))
             _persist_job(job)
+
+    def _on_task_done(_task: asyncio.Task[Any], jid: str = job_id) -> None:
+        _TASKS.pop(jid, None)
+        _evict_finished_jobs_from_memory()
 
     task = asyncio.create_task(_runner(), name=f"codex-job-{job_id}")
     _TASKS[job_id] = task
-    task.add_done_callback(lambda _t, jid=job_id: _TASKS.pop(jid, None))
+    task.add_done_callback(_on_task_done)
     return {
         "ok": True,
         "job_id": job_id,
@@ -1660,6 +1827,7 @@ def _read_cached_summary(path: Path) -> dict[str, Any] | None:
         return None
     cached = _SUMMARY_CACHE.get(path.stem)
     if cached and cached[:2] == (stat.st_mtime_ns, stat.st_size):
+        _SUMMARY_CACHE.move_to_end(path.stem)
         return dict(cached[2])
     try:
         item = json.loads(path.read_text(encoding="utf-8"))
@@ -1668,8 +1836,29 @@ def _read_cached_summary(path: Path) -> dict[str, Any] | None:
     if not isinstance(item, dict) or not item.get("job_id"):
         return None
     summary = _build_job_summary(item)
-    _SUMMARY_CACHE[item["job_id"]] = (stat.st_mtime_ns, stat.st_size, summary)
+    _lru_set(
+        _SUMMARY_CACHE,
+        str(item["job_id"]),
+        (stat.st_mtime_ns, stat.st_size, summary),
+        MAX_SUMMARY_CACHE_ENTRIES,
+    )
     return dict(summary)
+
+
+def lookup_thread_conversation(thread_id: str) -> dict[str, str | None]:
+    """Return stored conversation linkage from the newest job matching `thread_id`."""
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        return {"conversation_id": None, "parent_conversation_id": None, "root_conversation_id": None}
+    matches = [s for s in _all_job_summaries() if s.get("thread_id") == thread_id]
+    if not matches:
+        return {"conversation_id": None, "parent_conversation_id": None, "root_conversation_id": None}
+    matches.sort(key=_started_at_value, reverse=True)
+    newest = matches[0]
+    return {
+        "conversation_id": newest.get("conversation_id"),
+        "parent_conversation_id": newest.get("parent_conversation_id"),
+        "root_conversation_id": newest.get("root_conversation_id"),
+    }
 
 
 def _all_job_summaries() -> list[dict[str, Any]]:
@@ -1715,20 +1904,72 @@ def _matches_cwd(item: dict[str, Any], cwd_filter: Path | None) -> bool:
         )
 
 
-def list_jobs(
+def _matches_conversation(
+    item: dict[str, Any],
+    *,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+) -> bool:
+    cid = conversation_id.strip() if isinstance(conversation_id, str) and conversation_id.strip() else None
+    rcid = (
+        root_conversation_id.strip()
+        if isinstance(root_conversation_id, str) and root_conversation_id.strip()
+        else None
+    )
+    if cid is None and rcid is None:
+        return True
+    item_cid = item.get("conversation_id")
+    item_pcid = item.get("parent_conversation_id")
+    item_rcid = item.get("root_conversation_id")
+    if cid is not None:
+        return cid in (item_cid, item_pcid, item_rcid)
+    return rcid in (item_rcid, item_cid)
+
+
+def _filter_and_sort_summaries(
+    summaries: list[dict[str, Any]],
+    *,
     limit: int = 30,
     include_archived: bool = False,
     cwd_filter: str | None = None,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    scope: str | None = None,
     search: str | None = None,
 ) -> list[dict[str, Any]]:
-    items = _all_job_summaries()
-    base = _normalize_cwd_filter(cwd_filter)
+    items = list(summaries)
     if not include_archived:
         items = [item for item in items if not item.get("archived", False)]
-    items = [item for item in items if _matches_cwd(item, base)]
+    if scope == "conversation":
+        items = [
+            item
+            for item in items
+            if _matches_conversation(
+                item,
+                conversation_id=conversation_id,
+                root_conversation_id=root_conversation_id,
+            )
+        ]
+    elif scope == "workspace" or (scope is None and cwd_filter):
+        base = _normalize_cwd_filter(cwd_filter)
+        items = [item for item in items if _matches_cwd(item, base)]
+    elif scope is None and (conversation_id or root_conversation_id):
+        items = [
+            item
+            for item in items
+            if _matches_conversation(
+                item,
+                conversation_id=conversation_id,
+                root_conversation_id=root_conversation_id,
+            )
+        ]
+    elif cwd_filter:
+        base = _normalize_cwd_filter(cwd_filter)
+        items = [item for item in items if _matches_cwd(item, base)]
+
     if search:
         needle = search.casefold()
-        fields = ("title", "job_id", "cwd", "role", "batch_id")
+        fields = ("title", "job_id", "cwd", "role", "batch_id", "conversation_id")
         items = [
             item
             for item in items
@@ -1736,7 +1977,7 @@ def list_jobs(
         ]
     items.sort(
         key=lambda item: (
-            item.get("status") == "running",
+            item.get("status") == "running" and not item.get("orphaned", False),
             bool(item.get("pinned", False)),
             _started_at_value(item),
         ),
@@ -1745,21 +1986,44 @@ def list_jobs(
     return items[: max(1, limit)]
 
 
-def get_session_stats() -> dict[str, Any]:
+def list_jobs(
+    limit: int = 30,
+    include_archived: bool = False,
+    cwd_filter: str | None = None,
+    search: str | None = None,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    scope: str | None = None,
+) -> list[dict[str, Any]]:
+    return _filter_and_sort_summaries(
+        _all_job_summaries(),
+        limit=limit,
+        include_archived=include_archived,
+        cwd_filter=cwd_filter,
+        conversation_id=conversation_id,
+        root_conversation_id=root_conversation_id,
+        scope=scope,
+        search=search,
+    )
+
+
+def get_session_stats(summaries: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     total_bytes = 0
     if JOBS_DIR.is_dir():
-        for pattern in ("*.json", "*.md"):
-            for path in JOBS_DIR.glob(pattern):
+        for path in JOBS_DIR.iterdir():
+            if path.suffix in (".json", ".md"):
                 with contextlib.suppress(OSError):
                     total_bytes += path.stat().st_size
-    jobs = _all_job_summaries()
+    jobs = summaries if summaries is not None else _all_job_summaries()
     archived_count = sum(bool(job.get("archived", False)) for job in jobs)
     return {
         "total_count": len(jobs),
         "active_count": len(jobs) - archived_count,
         "archived_count": archived_count,
         "pinned_count": sum(bool(job.get("pinned", False)) for job in jobs),
-        "running_count": sum(job.get("status") == "running" for job in jobs),
+        "running_count": sum(
+            job.get("status") == "running" and not job.get("orphaned", False) for job in jobs
+        ),
         "total_bytes": total_bytes,
     }
 
@@ -1839,7 +2103,7 @@ def apply_session_retention(policy: dict[str, Any] | None = None) -> dict[str, i
         return result
     candidates = [
         item
-        for item in _all_job_records()
+        for item in _all_job_summaries()
         if item.get("status") != "running" and not item.get("pinned", False)
     ]
     if mode == "auto_archive":
@@ -1849,7 +2113,9 @@ def apply_session_retention(policy: dict[str, Any] | None = None) -> dict[str, i
     for index, item in enumerate(candidates):
         if index < settings["retention_keep"] and _started_at_value(item) >= cutoff:
             continue
-        job_id = item.get("job_id")
+        job_id = str(item.get("job_id") or "")
+        if not job_id:
+            continue
         if mode == "auto_archive":
             update_job_metadata(job_id, archived=True)
             result["archived"] += 1
@@ -1907,7 +2173,7 @@ def manage_sessions(
         counts["updated"] = counts["archived"]
     else:
         base = _normalize_cwd_filter(cwd_filter)
-        records = [item for item in _all_job_records() if _matches_cwd(item, base)]
+        records = [item for item in _all_job_summaries() if _matches_cwd(item, base)]
         for item in records:
             if item.get("status") == "running" or item.get("pinned", False):
                 continue
@@ -1915,14 +2181,14 @@ def manage_sessions(
             if action == "archive_completed":
                 if archived:
                     continue
-                update_job_metadata(item["job_id"], archived=True)
+                update_job_metadata(str(item["job_id"]), archived=True)
                 counts["updated"] += 1
                 counts["archived"] += 1
             elif action == "clear_archived":
                 if archived:
-                    counts["deleted"] += int(delete_job_files(item["job_id"]))
+                    counts["deleted"] += int(delete_job_files(str(item["job_id"])))
             else:
-                counts["deleted"] += int(delete_job_files(item["job_id"]))
+                counts["deleted"] += int(delete_job_files(str(item["job_id"])))
     response.update(counts)
     response["session_stats"] = get_session_stats()
     return response
@@ -1934,18 +2200,26 @@ def get_monitor_snapshot(
     include_archived: bool = False,
     cwd_filter: str | None = None,
     search: str | None = None,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     """Return full rich payload for the Codex Monitor MCP App UI."""
-    jobs = list_jobs(
+    all_summaries = _all_job_summaries()
+    jobs = _filter_and_sort_summaries(
+        all_summaries,
         limit=limit,
         include_archived=include_archived,
         cwd_filter=cwd_filter,
+        conversation_id=conversation_id,
+        root_conversation_id=root_conversation_id,
+        scope=scope,
         search=search,
     )
     selected_id = job_id
     if not selected_id and jobs:
         selected_id = next(
-            (job["job_id"] for job in jobs if job.get("status") == "running"),
+            (job["job_id"] for job in jobs if job.get("status") == "running" and not job.get("orphaned")),
             jobs[0].get("job_id"),
         )
     selected = _load_job_record(selected_id) if selected_id else None
@@ -1953,15 +2227,24 @@ def get_monitor_snapshot(
         selected = dict(selected)
         selected.setdefault("pinned", False)
         selected.setdefault("archived", False)
+        selected["orphaned"] = bool(
+            selected.get("status") == "running" and selected_id not in _JOBS
+        )
         selected["changed_files"] = [
             dict(changed) if isinstance(changed, dict) else changed
             for changed in selected.get("changed_files") or []
         ]
         _enrich_changed_files_from_rollout(selected)
         _attach_rollout_subagents(selected)
+    resolved_scope = scope or (
+        "conversation" if (conversation_id or root_conversation_id) else ("workspace" if cwd_filter else "all")
+    )
     return {
         "jobs": jobs,
         "selected_job_id": selected_id,
         "selected_job": selected,
-        "session_stats": get_session_stats(),
+        "session_stats": get_session_stats(summaries=all_summaries),
+        "scope": resolved_scope,
+        "scope_conversation_id": conversation_id,
+        "scope_root_conversation_id": root_conversation_id,
     }

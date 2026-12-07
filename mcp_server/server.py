@@ -14,6 +14,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.request
 from pathlib import Path
@@ -33,6 +34,7 @@ from runner import (  # noqa: E402
     get_job_status,
     get_monitor_snapshot,
     list_jobs,
+    lookup_thread_conversation,
     start_codex_background_job,
     wait_for_job,
     wait_for_jobs,
@@ -403,11 +405,98 @@ def _collect_capabilities(query_remote_models: bool = False) -> dict:
     return payload
 
 
+_CAPABILITIES_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "payload": None}
+_CAPABILITIES_CACHE_TTL_SEC = 5.0
+
+
+def _safe_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _clean_conv_id(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _extract_meta_dict(ctx: Context | None) -> dict[str, Any]:
+    if ctx is None:
+        return {}
+    req_ctx = getattr(ctx, "request_context", None)
+    meta = getattr(req_ctx, "meta", None)
+    if meta is None:
+        return {}
+    if isinstance(meta, dict):
+        return meta
+    if hasattr(meta, "model_dump"):
+        dumped = meta.model_dump()
+        return dumped if isinstance(dumped, dict) else {}
+    return {}
+
+
+def _resolve_conversation_context(
+    ctx: Context | None,
+    *,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    meta = _extract_meta_dict(ctx)
+    conv_id = (
+        _clean_conv_id(conversation_id)
+        or _clean_conv_id(meta.get("antigravity.google/conversation_id"))
+        or _clean_conv_id(meta.get("conversation_id"))
+    )
+    parent_conv_id = (
+        _clean_conv_id(parent_conversation_id)
+        or _clean_conv_id(meta.get("antigravity.google/parent_conversation_id"))
+        or _clean_conv_id(meta.get("parent_conversation_id"))
+    )
+    root_conv_id = (
+        _clean_conv_id(root_conversation_id)
+        or _clean_conv_id(meta.get("antigravity.google/root_conversation_id"))
+        or _clean_conv_id(meta.get("root_conversation_id"))
+    )
+    if root_conv_id is None and conv_id is not None and parent_conv_id is None:
+        root_conv_id = conv_id
+    return conv_id, parent_conv_id, root_conv_id
+
+
+def _collect_capabilities_cached() -> dict:
+    cache_key = (
+        str(CODEX_HOME_DIR),
+        str(DEFAULTS_FILE),
+        str(CC_SWITCH_DB),
+        _safe_mtime_ns(CODEX_HOME_DIR / "config.toml"),
+        _safe_mtime_ns(CODEX_HOME_DIR / "cc-switch-model-catalog.json"),
+        _safe_mtime_ns(CODEX_HOME_DIR / "auth.json"),
+        _safe_mtime_ns(DEFAULTS_FILE),
+        _safe_mtime_ns(CC_SWITCH_DB),
+    )
+    now = time.monotonic()
+    cached = _CAPABILITIES_CACHE.get("payload")
+    if (
+        cached is not None
+        and _CAPABILITIES_CACHE.get("key") == cache_key
+        and (now - float(_CAPABILITIES_CACHE.get("ts") or 0.0)) < _CAPABILITIES_CACHE_TTL_SEC
+    ):
+        return cached
+    payload = _collect_capabilities(query_remote_models=False)
+    _CAPABILITIES_CACHE["key"] = cache_key
+    _CAPABILITIES_CACHE["ts"] = now
+    _CAPABILITIES_CACHE["payload"] = payload
+    return payload
+
+
 def _with_app_metadata(payload: dict | None = None) -> dict:
     result = dict(payload or {})
-    result["defaults"] = load_defaults()
+    caps = _collect_capabilities_cached()
+    result["defaults"] = caps.get("worker_defaults") or load_defaults()
     result["session_policy"] = runner.load_session_policy()
-    result["capabilities"] = _collect_capabilities(query_remote_models=False)
+    result["capabilities"] = caps
     return result
 
 
@@ -438,9 +527,29 @@ def monitor_html() -> str:
     ),
     meta=MONITOR_PANE_META,
 )
-async def codex_monitor(job_id: str | None = None) -> CallToolResult:
+async def codex_monitor(
+    job_id: str | None = None,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    cwd_filter: str | None = None,
+    scope: Literal["conversation", "workspace", "all"] | None = None,
+    ctx: Context | None = None,
+) -> CallToolResult:
     """Open or update the Codex Monitor MCP App view."""
-    snap = _with_app_metadata(get_monitor_snapshot(job_id=job_id))
+    conv_id, _, root_conv_id = _resolve_conversation_context(
+        ctx,
+        conversation_id=conversation_id,
+        root_conversation_id=root_conversation_id,
+    )
+    snap = _with_app_metadata(
+        get_monitor_snapshot(
+            job_id=job_id,
+            cwd_filter=cwd_filter,
+            conversation_id=conv_id,
+            root_conversation_id=root_conv_id,
+            scope=scope,
+        )
+    )
     return CallToolResult(
         content=[TextContent(type="text", text=_monitor_summary_text(snap))],
         structuredContent=snap,
@@ -454,8 +563,17 @@ async def codex_monitor_snapshot(
     cwd_filter: str | None = None,
     search: str | None = None,
     limit: int = 30,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    scope: Literal["conversation", "workspace", "all"] | None = None,
+    ctx: Context | None = None,
 ) -> CallToolResult:
     """App-only tool for polling live Codex job state and full event logs."""
+    conv_id, _, root_conv_id = _resolve_conversation_context(
+        ctx,
+        conversation_id=conversation_id,
+        root_conversation_id=root_conversation_id,
+    )
     snap = _with_app_metadata(
         get_monitor_snapshot(
             job_id=job_id,
@@ -463,6 +581,9 @@ async def codex_monitor_snapshot(
             cwd_filter=cwd_filter,
             search=search,
             limit=limit,
+            conversation_id=conv_id,
+            root_conversation_id=root_conv_id,
+            scope=scope,
         )
     )
     return CallToolResult(
@@ -472,10 +593,28 @@ async def codex_monitor_snapshot(
 
 
 @mcp.tool(meta=APP_ONLY_META)
-async def codex_app_cancel(job_id: str) -> CallToolResult:
+async def codex_app_cancel(
+    job_id: str,
+    include_archived: bool = False,
+    cwd_filter: str | None = None,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    scope: Literal["conversation", "workspace", "all"] | None = None,
+) -> CallToolResult:
     """App-only tool allowing the Codex Monitor Stop button to cancel a running job."""
     await cancel_job(job_id)
-    snap = _with_app_metadata(get_monitor_snapshot(job_id=job_id))
+    snap_kwargs: dict[str, Any] = {"job_id": job_id}
+    if include_archived:
+        snap_kwargs["include_archived"] = True
+    if cwd_filter is not None:
+        snap_kwargs["cwd_filter"] = cwd_filter
+    if _clean_conv_id(conversation_id) is not None:
+        snap_kwargs["conversation_id"] = _clean_conv_id(conversation_id)
+    if _clean_conv_id(root_conversation_id) is not None:
+        snap_kwargs["root_conversation_id"] = _clean_conv_id(root_conversation_id)
+    if scope is not None:
+        snap_kwargs["scope"] = scope
+    snap = _with_app_metadata(get_monitor_snapshot(**snap_kwargs))
     return CallToolResult(
         content=[TextContent(type="text", text="cancelled")],
         structuredContent=snap,
@@ -483,10 +622,29 @@ async def codex_app_cancel(job_id: str) -> CallToolResult:
 
 
 @mcp.tool(meta=APP_ONLY_META)
-async def codex_app_steer(job_id: str, prompt: str) -> CallToolResult:
+async def codex_app_steer(
+    job_id: str,
+    prompt: str,
+    include_archived: bool = False,
+    cwd_filter: str | None = None,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    scope: Literal["conversation", "workspace", "all"] | None = None,
+) -> CallToolResult:
     """App-only tool to cancel a worker and continue its Codex thread."""
     new_job = await _steer_job_impl(job_id, prompt)
-    snap = _with_app_metadata(get_monitor_snapshot(job_id=new_job["job_id"]))
+    snap_kwargs: dict[str, Any] = {"job_id": new_job["job_id"]}
+    if include_archived:
+        snap_kwargs["include_archived"] = True
+    if cwd_filter is not None:
+        snap_kwargs["cwd_filter"] = cwd_filter
+    if _clean_conv_id(conversation_id) is not None:
+        snap_kwargs["conversation_id"] = _clean_conv_id(conversation_id)
+    if _clean_conv_id(root_conversation_id) is not None:
+        snap_kwargs["root_conversation_id"] = _clean_conv_id(root_conversation_id)
+    if scope is not None:
+        snap_kwargs["scope"] = scope
+    snap = _with_app_metadata(get_monitor_snapshot(**snap_kwargs))
     return CallToolResult(
         content=[TextContent(type="text", text="steered")],
         structuredContent=snap,
@@ -505,6 +663,9 @@ async def codex_app_manage_sessions(
     cwd_filter: str | None = None,
     search: str | None = None,
     limit: int = 30,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    scope: Literal["conversation", "workspace", "all"] | None = None,
 ) -> CallToolResult:
     """App-only session lifecycle controls and retention settings."""
     action_result = runner.manage_sessions(
@@ -525,6 +686,9 @@ async def codex_app_manage_sessions(
         cwd_filter=cwd_filter,
         search=search,
         limit=limit,
+        conversation_id=_clean_conv_id(conversation_id),
+        root_conversation_id=_clean_conv_id(root_conversation_id),
+        scope=scope,
     )
     snap["session_action"] = action_result
     snap = _with_app_metadata(snap)
@@ -567,6 +731,7 @@ async def codex_set_defaults(
     DEFAULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(DEFAULTS_FILE.parent, 0o700)
     runner._atomic_write(DEFAULTS_FILE, json.dumps(payload, ensure_ascii=False, indent=2))
+    _CAPABILITIES_CACHE["key"] = None
     result = _with_app_metadata()
     return CallToolResult(
         content=[TextContent(type="text", text="ok")],
@@ -599,10 +764,19 @@ async def codex_run(
     model: str | None = None,
     provider_name: str | None = None,
     worktree: bool = False,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
     timeout_sec: int = 150,
     ctx: Context | None = None,
 ) -> str:
     """Run a Codex agent session synchronously with live MCP progress streaming."""
+    conv_id, parent_conv_id, root_conv_id = _resolve_conversation_context(
+        ctx,
+        conversation_id=conversation_id,
+        parent_conversation_id=parent_conversation_id,
+        root_conversation_id=root_conversation_id,
+    )
     model, reasoning_effort, provider_name, _ = _resolve_execution_options(
         model, reasoning_effort, provider_name
     )
@@ -623,6 +797,9 @@ async def codex_run(
         task_preview=prompt.strip(),
         title=title,
         directive_note=ANTI_HEDGING_DIRECTIVE,
+        conversation_id=conv_id,
+        parent_conversation_id=parent_conv_id,
+        root_conversation_id=root_conv_id,
         worktree=worktree,
         sandbox=sandbox,
         env=env,
@@ -646,12 +823,22 @@ async def codex_start(
     batch_id: str | None = None,
     role: str | None = None,
     parent_job_id: str | None = None,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Start a long-running Codex task in the background and return `job_id` immediately.
 
     `timeout_sec <= 0` (the default) imposes no hard wall-clock limit so deep `high`/`max`
     tasks can finish naturally; stop manually anytime via `codex_cancel` or Monitor `Stop`.
     """
+    conv_id, parent_conv_id, root_conv_id = _resolve_conversation_context(
+        ctx,
+        conversation_id=conversation_id,
+        parent_conversation_id=parent_conversation_id,
+        root_conversation_id=root_conversation_id,
+    )
     model, reasoning_effort, provider_name, _ = _resolve_execution_options(
         model, reasoning_effort, provider_name
     )
@@ -675,6 +862,9 @@ async def codex_start(
         batch_id=batch_id,
         role=role,
         parent_job_id=parent_job_id,
+        conversation_id=conv_id,
+        parent_conversation_id=parent_conv_id,
+        root_conversation_id=root_conv_id,
         worktree=worktree,
         sandbox=sandbox,
         env=env,
@@ -714,9 +904,27 @@ async def codex_cancel(job_id: str) -> str:
 
 
 @mcp.tool()
-async def codex_list_jobs(limit: int = 10) -> str:
+async def codex_list_jobs(
+    limit: int = 10,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    cwd_filter: str | None = None,
+    scope: Literal["conversation", "workspace", "all"] | None = None,
+) -> str:
     """List recent and active Codex worker jobs newest-first."""
-    return json.dumps({"jobs": list_jobs(limit=limit)}, ensure_ascii=False, indent=2)
+    return json.dumps(
+        {
+            "jobs": list_jobs(
+                limit=limit,
+                cwd_filter=cwd_filter,
+                conversation_id=_clean_conv_id(conversation_id),
+                root_conversation_id=_clean_conv_id(root_conversation_id),
+                scope=scope,
+            )
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 @mcp.tool()
@@ -729,10 +937,24 @@ async def codex_reply(
     reasoning_effort: str | None = None,
     model: str | None = None,
     provider_name: str | None = None,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
     timeout_sec: int = 150,
     ctx: Context | None = None,
 ) -> str:
     """Continue an existing Codex thread by `thread_id` with live MCP progress streaming."""
+    conv_id, parent_conv_id, root_conv_id = _resolve_conversation_context(
+        ctx,
+        conversation_id=conversation_id,
+        parent_conversation_id=parent_conversation_id,
+        root_conversation_id=root_conversation_id,
+    )
+    if conv_id is None and root_conv_id is None:
+        inherited = lookup_thread_conversation(thread_id)
+        conv_id = inherited["conversation_id"]
+        parent_conv_id = parent_conv_id or inherited["parent_conversation_id"]
+        root_conv_id = inherited["root_conversation_id"]
     model, reasoning_effort, provider_name, _ = _resolve_execution_options(
         model, reasoning_effort, provider_name
     )
@@ -752,6 +974,9 @@ async def codex_reply(
         task_preview=prompt.strip(),
         title=title or f"Follow-up: {prompt.strip()[:40]}",
         directive_note=ANTI_HEDGING_DIRECTIVE,
+        conversation_id=conv_id,
+        parent_conversation_id=parent_conv_id,
+        root_conversation_id=root_conv_id,
         sandbox=sandbox,
         env=env,
         tmp_dir=tmp_dir,
@@ -793,9 +1018,24 @@ async def codex_reply_start(
     batch_id: str | None = None,
     role: str | None = None,
     parent_job_id: str | None = None,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
     timeout_sec: int = 0,
+    ctx: Context | None = None,
 ) -> str:
     """Start a background continuation of an existing Codex thread."""
+    conv_id, parent_conv_id, root_conv_id = _resolve_conversation_context(
+        ctx,
+        conversation_id=conversation_id,
+        parent_conversation_id=parent_conversation_id,
+        root_conversation_id=root_conversation_id,
+    )
+    if conv_id is None and root_conv_id is None:
+        inherited = lookup_thread_conversation(thread_id)
+        conv_id = inherited["conversation_id"]
+        parent_conv_id = parent_conv_id or inherited["parent_conversation_id"]
+        root_conv_id = inherited["root_conversation_id"]
     model, reasoning_effort, provider_name, _ = _resolve_execution_options(
         model, reasoning_effort, provider_name
     )
@@ -818,6 +1058,9 @@ async def codex_reply_start(
         batch_id=batch_id,
         role=role,
         parent_job_id=parent_job_id,
+        conversation_id=conv_id,
+        parent_conversation_id=parent_conv_id,
+        root_conversation_id=root_conv_id,
         sandbox=sandbox,
         env=env,
         tmp_dir=tmp_dir,
@@ -842,6 +1085,10 @@ async def _steer_job_impl(
     thread_id = prior.get("thread_id")
     if not thread_id:
         raise ValueError("Job has no thread_id yet")
+    extra_conv: dict[str, Any] = {}
+    for key in ("conversation_id", "parent_conversation_id", "root_conversation_id"):
+        if prior.get(key) is not None:
+            extra_conv[key] = prior.get(key)
     result = await codex_reply_start(
         thread_id=thread_id,
         prompt=prompt,
@@ -854,6 +1101,7 @@ async def _steer_job_impl(
         batch_id=prior.get("batch_id"),
         role=prior.get("role"),
         parent_job_id=job_id,
+        **extra_conv,
     )
     return json.loads(result)
 
@@ -885,10 +1133,19 @@ async def codex_review(
     reasoning_effort: str | None = None,
     model: str | None = None,
     provider_name: str | None = None,
+    conversation_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
     timeout_sec: int = 150,
     ctx: Context | None = None,
 ) -> str:
     """Run a read-only Codex code review on uncommitted changes, a branch diff, or a commit."""
+    conv_id, parent_conv_id, root_conv_id = _resolve_conversation_context(
+        ctx,
+        conversation_id=conversation_id,
+        parent_conversation_id=parent_conversation_id,
+        root_conversation_id=root_conversation_id,
+    )
     model, reasoning_effort, provider_name, _ = _resolve_execution_options(
         model, reasoning_effort, provider_name
     )
@@ -927,6 +1184,9 @@ async def codex_review(
         task_preview=(prompt or "code review").strip(),
         title=title or "Code Review",
         directive_note=ANTI_HEDGING_DIRECTIVE if stdin_text else "",
+        conversation_id=conv_id,
+        parent_conversation_id=parent_conv_id,
+        root_conversation_id=root_conv_id,
         env=env,
         tmp_dir=tmp_dir,
         ctx=ctx,
