@@ -61,6 +61,12 @@ body {
   border: 1px solid var(--color-border-info, rgba(96, 165, 250, 0.4));
 }
 
+.badge-interrupted {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--color-text-warning, #b88b48);
+  border: 1px solid rgba(184, 139, 72, 0.35);
+}
+
 .badge-completed {
   background: var(--color-background-success, rgba(34, 197, 94, 0.16));
   color: var(--color-text-success, #4ade80);

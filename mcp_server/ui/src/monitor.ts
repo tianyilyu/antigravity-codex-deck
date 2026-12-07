@@ -150,6 +150,9 @@ interface MonitorSnapshot {
   scope_conversation_id?: string | null;
   scope_root_conversation_id?: string | null;
   scope_workspace_cwd?: string | null;
+  host_conversation_id?: string | null;
+  host_root_conversation_id?: string | null;
+  host_workspace_cwd?: string | null;
   workspaces?: string[];
 }
 
@@ -170,6 +173,14 @@ let scopeInitialized = false;
 let pinnedConversationId: string | null = null;
 let pinnedRootConversationId: string | null = null;
 let pinnedWorkspaceCwd: string | null = null;
+let lastHostConversationId: string | null = null;
+let lastHostRootConversationId: string | null = null;
+let lastHostWorkspaceCwd: string | null = null;
+let manualScopeOverride = false;
+let manualWorkspaceOverride = false;
+let hostConnected = false;
+let contextSyncTimer: number | null = null;
+let lastContextSyncAt = 0;
 let knownWorkspaces: string[] = [];
 let autoFollow = true;
 let showFleetAll = false;
@@ -193,6 +204,25 @@ function esc(value: unknown): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function isLiveRunning(j: JobSummary): boolean {
+  return j.status === 'running' && !j.orphaned;
+}
+
+function isInterrupted(j: JobSummary): boolean {
+  return j.status === 'running' && Boolean(j.orphaned);
+}
+
+function formatJobStatus(j: JobSummary): { label: string; cssClass: string; tooltip: string } {
+  if (isInterrupted(j)) {
+    return {
+      label: '已断开',
+      cssClass: 'badge-interrupted',
+      tooltip: '原 MCP 服务已重启或连接断开，后台进程已停止（非实时运行），可删除/归档或基于 thread_id 续跑',
+    };
+  }
+  return { label: j.status, cssClass: `badge-${j.status}`, tooltip: `任务状态：${j.status}` };
 }
 
 function fmtTime(ts: number): string {
@@ -436,17 +466,18 @@ function humanizeStep(ev: FullEvent): { badge: string; title: string; isMarkdown
 
 function activeCwdFilter(): string | undefined {
   if (!sessionScopeCwd) return undefined;
-  return snapshot.selected_job?.cwd || snapshot.jobs?.find((j) => j.cwd)?.cwd || undefined;
+  return activeWorkspaceCwd() || snapshot.selected_job?.cwd || snapshot.jobs?.find((j) => j.cwd)?.cwd || undefined;
 }
 
 function buildRenderSignature(snap: MonitorSnapshot): string {
   const job = snap.selected_job;
   const jobsKey = (snap.jobs || [])
-    .map((j) => `${j.job_id}:${j.status}:${j.pinned ? 1 : 0}:${j.archived ? 1 : 0}:${j.title || ''}:${j.event_count}:${j.latest_step || ''}`)
+    .map((j) => `${j.job_id}:${j.status}:${Boolean(j.orphaned)}:${j.pinned ? 1 : 0}:${j.archived ? 1 : 0}:${j.title || ''}:${j.event_count}:${j.latest_step || ''}`)
     .join('|');
   const defKey = JSON.stringify(snap.defaults || {});
   const sesKey = `${showSessionManager}:${sessionIncludeArchived}:${sessionScopeCwd}:${sessionSearch}:${editingTitleJobId || ''}:${confirmActionKey || ''}:${JSON.stringify(snap.session_policy || {})}:${JSON.stringify(snap.session_stats || {})}`;
-  if (!job) return `empty|${jobsKey}|${defKey}|${sesKey}|${showFleetAll}|${statusNotice}`;
+  const scopeKey = `${scopeMode}:${pinnedConversationId}:${pinnedRootConversationId}:${pinnedWorkspaceCwd}:${knownWorkspaces.join(',')}`;
+  if (!job) return `empty|${jobsKey}|${defKey}|${sesKey}|${scopeKey}|${showFleetAll}|${statusNotice}`;
   const evs = job.full_events || [];
   const lastStep = evs.length ? evs[evs.length - 1].step : 0;
   const saKey = (job.subagents || [])
@@ -458,6 +489,7 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
     sesKey,
     job.job_id,
     job.status,
+    Boolean(job.orphaned),
     lastStep,
     evs.length,
     (job.changed_files || []).length,
@@ -577,11 +609,21 @@ function syncKnownWorkspaces(snap: MonitorSnapshot): void {
 
 function activeWorkspaceCwd(): string | undefined {
   if (pinnedWorkspaceCwd) return pinnedWorkspaceCwd;
+  if (lastHostWorkspaceCwd) return lastHostWorkspaceCwd;
   if (snapshot.scope_workspace_cwd) return snapshot.scope_workspace_cwd;
-  return knownWorkspaces[0] || undefined;
+  return undefined;
 }
 
-function appendScopeArgs(args: Record<string, unknown>): void {
+function appendScopeArgs(args: Record<string, unknown>, forSnapshot = true): void {
+  if (!scopeInitialized && forSnapshot) {
+    delete args.scope;
+    delete args.conversation_id;
+    delete args.root_conversation_id;
+    delete args.cwd_filter;
+    args.follow_host = true;
+    return;
+  }
+  if (forSnapshot) args.follow_host = !manualWorkspaceOverride && !manualScopeOverride;
   const effectiveScope: ScopeMode =
     scopeMode === 'conversation' && !pinnedConversationId && !pinnedRootConversationId ? 'all' : scopeMode;
   args.scope = effectiveScope;
@@ -589,7 +631,9 @@ function appendScopeArgs(args: Record<string, unknown>): void {
     if (pinnedConversationId) args.conversation_id = pinnedConversationId;
     if (pinnedRootConversationId) args.root_conversation_id = pinnedRootConversationId;
   } else if (effectiveScope === 'workspace') {
-    const ws = activeWorkspaceCwd();
+    const ws = manualWorkspaceOverride || !forSnapshot || !snapshot.host_workspace_cwd
+      ? pinnedWorkspaceCwd || lastHostWorkspaceCwd || knownWorkspaces[0]
+      : null;
     if (ws && !('cwd_filter' in args)) args.cwd_filter = ws;
   }
 }
@@ -599,32 +643,60 @@ async function callMonitorTool(name: string, args: Record<string, unknown>) {
     const res = await app.callServerTool({ name, arguments: args });
     if (!res.isError) return res;
     const msg = JSON.stringify(res.content || '');
-    if (/unexpected keyword|extra_forbidden|validation error|scope|conversation_id/i.test(msg)) {
+    if (/unexpected keyword|extra_forbidden|validation error|scope|conversation_id|follow_host|-32602/i.test(msg)) {
       const legacyArgs = { ...args };
       delete legacyArgs.scope;
       delete legacyArgs.conversation_id;
       delete legacyArgs.root_conversation_id;
+      delete legacyArgs.follow_host;
       return await app.callServerTool({ name, arguments: legacyArgs });
     }
     return res;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/unexpected keyword|extra_forbidden|validation error|scope|conversation_id|-32602/i.test(msg)) {
+    if (/unexpected keyword|extra_forbidden|validation error|scope|conversation_id|follow_host|-32602/i.test(msg)) {
       const legacyArgs = { ...args };
       delete legacyArgs.scope;
       delete legacyArgs.conversation_id;
       delete legacyArgs.root_conversation_id;
+      delete legacyArgs.follow_host;
       return await app.callServerTool({ name, arguments: legacyArgs });
     }
     throw err;
   }
 }
 
-function capturePinnedScope(snap: MonitorSnapshot): void {
+function capturePinnedScope(snap: MonitorSnapshot, allowUpdateOnHostChange = true): boolean {
   syncKnownWorkspaces(snap);
-  if (snap.scope_conversation_id) pinnedConversationId = snap.scope_conversation_id;
-  if (snap.scope_root_conversation_id) pinnedRootConversationId = snap.scope_root_conversation_id;
-  if (snap.scope_workspace_cwd) pinnedWorkspaceCwd = snap.scope_workspace_cwd;
+  const hasHostContext = 'host_conversation_id' in snap || 'host_root_conversation_id' in snap || 'host_workspace_cwd' in snap;
+  const nextHostConversationId = snap.host_conversation_id ?? null;
+  const nextHostRootConversationId = snap.host_root_conversation_id ?? null;
+  const nextHostWorkspaceCwd = snap.host_workspace_cwd ?? null;
+  const hostChanged = allowUpdateOnHostChange && hasHostContext && scopeInitialized && (
+    nextHostConversationId !== lastHostConversationId ||
+    nextHostRootConversationId !== lastHostRootConversationId ||
+    nextHostWorkspaceCwd !== lastHostWorkspaceCwd
+  );
+  if (allowUpdateOnHostChange && hasHostContext) {
+    lastHostConversationId = nextHostConversationId;
+    lastHostRootConversationId = nextHostRootConversationId;
+    lastHostWorkspaceCwd = nextHostWorkspaceCwd;
+  }
+  if (hostChanged) {
+    pinnedConversationId = nextHostConversationId;
+    pinnedRootConversationId = nextHostRootConversationId;
+    pinnedWorkspaceCwd = nextHostWorkspaceCwd;
+    manualScopeOverride = false;
+    manualWorkspaceOverride = false;
+    scopeMode = nextHostConversationId || nextHostRootConversationId
+      ? 'conversation'
+      : nextHostWorkspaceCwd ? 'workspace' : 'all';
+    autoFollow = true;
+  } else {
+    pinnedConversationId = snap.scope_conversation_id ?? pinnedConversationId;
+    pinnedRootConversationId = snap.scope_root_conversation_id ?? pinnedRootConversationId;
+    if (!manualWorkspaceOverride) pinnedWorkspaceCwd = snap.scope_workspace_cwd ?? pinnedWorkspaceCwd;
+  }
   if (!scopeInitialized) {
     if (snap.scope === 'conversation' || snap.scope === 'workspace' || snap.scope === 'all') {
       scopeMode = snap.scope;
@@ -633,12 +705,13 @@ function capturePinnedScope(snap: MonitorSnapshot): void {
     }
     scopeInitialized = true;
   }
+  return hostChanged;
 }
 
 function syncPolling(): void {
   const anyRunning =
-    (snapshot.selected_job?.status === 'running' && !snapshot.selected_job?.orphaned) ||
-    (snapshot.jobs || []).some((j) => j.status === 'running' && !j.orphaned);
+    (snapshot.selected_job && isLiveRunning(snapshot.selected_job)) ||
+    (snapshot.jobs || []).some(isLiveRunning);
 
   if (anyRunning && pollTimer === null) {
     pollTimer = window.setInterval(() => {
@@ -652,6 +725,7 @@ function syncPolling(): void {
 async function refreshSnapshot(jobId?: string, forceRender = false): Promise<void> {
   if (inFlight) return;
   inFlight = true;
+  let hostChanged = false;
   try {
     const args: Record<string, unknown> = {
       include_archived: sessionIncludeArchived,
@@ -665,15 +739,14 @@ async function refreshSnapshot(jobId?: string, forceRender = false): Promise<voi
     const res = await callMonitorTool('codex_monitor_snapshot', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
-      syncKnownWorkspaces(snapshot);
-      if (!pinnedWorkspaceCwd && snapshot.scope_workspace_cwd) {
-        pinnedWorkspaceCwd = snapshot.scope_workspace_cwd;
-      }
+      hostChanged = capturePinnedScope(snapshot);
       pruneExpandedSet(expandedSteps, snapshot.selected_job_id);
       pruneExpandedSet(expandedDiffs, snapshot.selected_job_id);
       pruneExpandedSet(expandedSubagents, snapshot.selected_job_id);
-      render(forceRender);
-      syncPolling();
+      if (!hostChanged) {
+        render(forceRender);
+        syncPolling();
+      }
     }
   } catch (err) {
     statusNotice = `刷新失败: ${err instanceof Error ? err.message : String(err)}`;
@@ -681,6 +754,7 @@ async function refreshSnapshot(jobId?: string, forceRender = false): Promise<voi
   } finally {
     inFlight = false;
   }
+  if (hostChanged) await refreshSnapshot(undefined, true);
 }
 
 async function manageSessionsAction(
@@ -702,7 +776,7 @@ async function manageSessionsAction(
     const cwdFilt = activeCwdFilter();
     if (cwdFilt && !('cwd_filter' in args)) args.cwd_filter = cwdFilt;
     if (sessionSearch.trim() && !('search' in args)) args.search = sessionSearch.trim();
-    appendScopeArgs(args);
+    appendScopeArgs(args, false);
     const res = await callMonitorTool('codex_app_manage_sessions', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
@@ -772,7 +846,7 @@ async function cancelCurrentJob(jobId: string): Promise<void> {
       job_id: jobId,
       include_archived: sessionIncludeArchived,
     };
-    appendScopeArgs(args);
+    appendScopeArgs(args, false);
     const res = await callMonitorTool('codex_app_cancel', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
@@ -798,7 +872,7 @@ async function steerCurrentJob(jobId: string, prompt: string): Promise<void> {
       prompt,
       include_archived: sessionIncludeArchived,
     };
-    appendScopeArgs(args);
+    appendScopeArgs(args, false);
     const res = await callMonitorTool('codex_app_steer', args);
     if (res.structuredContent) {
       snapshot = res.structuredContent as MonitorSnapshot;
@@ -862,7 +936,7 @@ function renderSessionManager(jobs: JobSummary[]): string {
     active_count: jobs.filter((j) => !j.archived).length,
     archived_count: jobs.filter((j) => j.archived).length,
     pinned_count: jobs.filter((j) => j.pinned).length,
-    running_count: jobs.filter((j) => j.status === 'running').length,
+    running_count: jobs.filter(isLiveRunning).length,
     total_bytes: 0,
   };
   const policy = snapshot.session_policy || {
@@ -875,6 +949,7 @@ function renderSessionManager(jobs: JobSummary[]): string {
     ? jobs
         .map((j) => {
           const isSelected = j.job_id === snapshot.selected_job_id;
+          const status = formatJobStatus(j);
           const cwdBase = j.cwd ? j.cwd.split('/').filter(Boolean).pop() || j.cwd : '';
           const diffBadge =
             typeof j.total_added === 'number' || typeof j.total_removed === 'number'
@@ -888,7 +963,7 @@ function renderSessionManager(jobs: JobSummary[]): string {
                  <button type="button" class="btn btn-ses-rename-cancel">取消</button>`
               : `<button type="button" class="btn btn-pin ${j.pinned ? 'pinned' : ''}" data-job-id="${esc(j.job_id)}" data-pinned="${j.pinned ? '1' : '0'}" title="${j.pinned ? '取消置顶' : '置顶保护'}">${j.pinned ? '★' : '☆'}</button>
                  <span class="session-title-text" title="${esc(j.title || j.job_id)}">${esc(j.title || j.job_id)}</span>
-                 <span class="badge badge-${esc(j.status)}">${esc(j.status)}</span>
+                 <span class="badge ${esc(status.cssClass)}" title="${esc(status.tooltip)}">${esc(status.label)}</span>
                  ${j.archived ? '<span class="step-kind">已归档</span>' : ''}`;
 
           return `
@@ -910,7 +985,7 @@ function renderSessionManager(jobs: JobSummary[]): string {
                        <button type="button" class="btn btn-ses-rename" data-job-id="${esc(j.job_id)}" data-title="${esc(j.title || '')}">改名</button>
                        <button type="button" class="btn btn-ses-archive" data-job-id="${esc(j.job_id)}" data-archived="${j.archived ? '1' : '0'}">${j.archived ? '恢复' : '归档'}</button>
                        ${
-                         j.status === 'running'
+                         isLiveRunning(j)
                            ? ''
                            : `<button type="button" class="btn ${delConfirm ? 'btn-danger' : ''} btn-ses-delete" data-job-id="${esc(j.job_id)}">${delConfirm ? '确认删除?' : '删除'}</button>`
                        }`
@@ -968,7 +1043,7 @@ function renderSessionManager(jobs: JobSummary[]): string {
 }
 
 function renderFleetStrip(jobs: JobSummary[], selectedJobId: string | null | undefined, selectedBatchId?: string | null): string {
-  const runningJobs = jobs.filter((j) => j.status === 'running');
+  const runningJobs = jobs.filter(isLiveRunning);
   const batchJobs = selectedBatchId ? jobs.filter((j) => j.batch_id === selectedBatchId) : [];
   const fleetJobs = showFleetAll
     ? jobs.slice(0, 8)
@@ -981,17 +1056,20 @@ function renderFleetStrip(jobs: JobSummary[], selectedJobId: string | null | und
   const cards = fleetJobs
     .map((j) => {
       const isSelected = j.job_id === selectedJobId;
+      const status = formatJobStatus(j);
       const roleLabel = j.role ? `[${j.role}] ` : '';
       const diffBadge =
         typeof j.total_added === 'number' || typeof j.total_removed === 'number'
           ? `<span class="stat-add">+${j.total_added ?? 0}</span><span class="stat-del">-${j.total_removed ?? 0}</span>`
           : '';
-      const stepText = j.latest_step ? esc(cleanShellCmd(j.latest_step)) : j.status === 'running' ? '执行中...' : '已完成';
+      const stepText = j.latest_step
+        ? esc(cleanShellCmd(j.latest_step))
+        : isInterrupted(j) ? '连接已断开（原服务已退出）' : isLiveRunning(j) ? '执行中...' : '已完成';
       return `
         <div class="fleet-card ${isSelected ? 'active' : ''}">
           <div class="fleet-head">
             <span class="fleet-title" title="${esc(j.title || j.job_id)}">${esc(roleLabel + (j.title || j.job_id.slice(0, 8)))}</span>
-            <span class="badge badge-${esc(j.status)}">${esc(j.status)}</span>
+            <span class="badge ${esc(status.cssClass)}" title="${esc(status.tooltip)}">${esc(status.label)}</span>
           </div>
           <div class="fleet-meta">
             <span>${esc(j.model || 'active')} · ${esc(j.reasoning_effort || 'default')}</span>
@@ -1002,7 +1080,7 @@ function renderFleetStrip(jobs: JobSummary[], selectedJobId: string | null | und
           <div class="fleet-step" title="${stepText}">${stepText}</div>
           <div class="controls">
             <button type="button" class="btn btn-fleet-focus ${isSelected ? 'btn-active' : ''}" data-job-id="${esc(j.job_id)}">${isSelected ? '当前查看' : '聚焦'}</button>
-            ${j.status === 'running' ? `<button type="button" class="btn btn-danger btn-fleet-stop" data-job-id="${esc(j.job_id)}">Stop</button>` : ''}
+            ${isLiveRunning(j) ? `<button type="button" class="btn btn-danger btn-fleet-stop" data-job-id="${esc(j.job_id)}">Stop</button>` : ''}
           </div>
         </div>
       `;
@@ -1207,7 +1285,7 @@ function render(force = false): void {
       const selected = j.job_id === snapshot.selected_job_id ? 'selected' : '';
       const shortTitle = j.title || j.job_id.slice(0, 8);
       const pinMark = j.pinned ? '★ ' : '';
-      return `<option value="${esc(j.job_id)}" ${selected}>${pinMark}[${esc(j.status)}] ${esc(shortTitle)} · ${j.elapsed_sec ?? 0}s</option>`;
+      return `<option value="${esc(j.job_id)}" ${selected}>${pinMark}[${esc(formatJobStatus(j).label)}] ${esc(shortTitle)} · ${j.elapsed_sec ?? 0}s</option>`;
     })
     .join('');
 
@@ -1260,10 +1338,12 @@ function render(force = false): void {
   }
 
   const allEvents = job.full_events || [];
+  const status = formatJobStatus(job);
   const latestRaw = allEvents.length ? allEvents[allEvents.length - 1] : null;
   const latestHuman = latestRaw ? humanizeStep(latestRaw) : null;
-  const bannerText =
-    job.status === 'running'
+  const bannerText = isInterrupted(job)
+    ? `任务状态：连接已断开（原 MCP 服务已重启，进程已停止，共 ${allEvents.length} 步，耗时 ${job.elapsed_sec ?? 0}s）`
+    : isLiveRunning(job)
       ? latestHuman
         ? `当前动作 [${latestHuman.badge}]：${latestHuman.title}`
         : '等待 Codex 输出首批事件...'
@@ -1344,14 +1424,14 @@ function render(force = false): void {
       <div class="topbar">
         <div class="title-row">
           <span>Codex Monitor</span>
-          <span class="badge badge-${esc(job.status)}">${esc(job.orphaned ? 'stale' : job.status)}</span>
+          <span class="badge ${esc(status.cssClass)}" title="${esc(status.tooltip)}">${esc(status.label)}</span>
         </div>
         <div class="controls">
           <select id="job-select" class="select">${jobOptions}</select>
           <button id="btn-session-toggle" class="btn ${showSessionManager ? 'btn-active' : ''}">${esc(sessionBtnLabel)}</button>
           <button id="btn-fleet-toggle" class="btn ${showFleetAll ? 'btn-active' : ''}">Fleet (${jobs.length})</button>
           <button id="btn-refresh" class="btn">刷新</button>
-          ${job.status === 'running' && !job.orphaned ? '<button id="btn-stop" class="btn btn-danger">Stop</button>' : ''}
+          ${isLiveRunning(job) ? '<button id="btn-stop" class="btn btn-danger">Stop</button>' : ''}
         </div>
       </div>
 
@@ -1367,7 +1447,7 @@ function render(force = false): void {
         <span class="live-banner-text">${esc(bannerText)}</span>
         <div class="controls">
           ${
-            canMessage && job.status !== 'running'
+            canMessage && !isLiveRunning(job)
               ? '<button id="btn-notify-done" class="btn btn-primary">通知 Gemini 验收</button>'
               : ''
           }
@@ -1464,7 +1544,7 @@ function render(force = false): void {
                 <div class="steer-actions">
                   ${
                     job.thread_id
-                      ? `<button id="btn-steer-codex" class="btn ${job.status === 'running' ? 'btn-danger' : 'btn-primary'}">${job.status === 'running' ? '中断并纠偏 Codex' : '基于此线程继续'}</button>`
+                      ? `<button id="btn-steer-codex" class="btn ${isLiveRunning(job) ? 'btn-danger' : 'btn-primary'}">${isLiveRunning(job) ? '中断并纠偏 Codex' : '基于此线程继续'}</button>`
                       : ''
                   }
                   ${
@@ -1514,7 +1594,7 @@ function render(force = false): void {
   });
 
   document.getElementById('btn-notify-done')?.addEventListener('click', () => {
-    void notifyGemini(`Codex 任务 \`${job.job_id}\`（${job.title || ''}）状态为 \`${job.status}\`，请查看结果并继续验收。`);
+    void notifyGemini(`Codex 任务 \`${job.job_id}\`（${job.title || ''}）状态为 \`${status.label}\`，请查看结果并继续验收。`);
   });
 
   document.getElementById('btn-fleet-toggle')?.addEventListener('click', () => {
@@ -1615,7 +1695,7 @@ function render(force = false): void {
     const note = steerDraft.trim();
     if (!note) return;
     void notifyGemini(
-      `[Codex Monitor 纠偏反馈] 任务 \`${job.job_id}\`（状态：${job.status}，模型：${job.model || 'default'}）：\n${note}\n\n请据此核查并修正后续执行方案。`,
+      `[Codex Monitor 纠偏反馈] 任务 \`${job.job_id}\`（状态：${status.label}，模型：${job.model || 'default'}）：\n${note}\n\n请据此核查并修正后续执行方案。`,
     );
   });
 }
@@ -1768,11 +1848,11 @@ function bindScopeHandlers(): void {
   document.querySelectorAll<HTMLButtonElement>('.scope-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const next = btn.dataset.scope as ScopeMode | undefined;
-      if (!next || next === scopeMode) return;
+      if (!next) return;
       scopeMode = next;
-      if (next === 'workspace' && !pinnedWorkspaceCwd && knownWorkspaces.length) {
-        pinnedWorkspaceCwd = snapshot.scope_workspace_cwd || knownWorkspaces[0];
-      }
+      manualScopeOverride = true;
+      manualWorkspaceOverride = false;
+      pinnedWorkspaceCwd = lastHostWorkspaceCwd || snapshot.scope_workspace_cwd || knownWorkspaces[0] || null;
       autoFollow = true;
       void refreshSnapshot(undefined, true);
     });
@@ -1780,6 +1860,8 @@ function bindScopeHandlers(): void {
   document.getElementById('scope-workspace-select')?.addEventListener('change', (e) => {
     const val = (e.target as HTMLSelectElement).value;
     pinnedWorkspaceCwd = val || null;
+    manualScopeOverride = true;
+    manualWorkspaceOverride = Boolean(val);
     scopeMode = 'workspace';
     autoFollow = true;
     void refreshSnapshot(undefined, true);
@@ -1831,6 +1913,24 @@ function applyThemeContext(ctx: { theme?: unknown; styles?: { variables?: unknow
   }
 }
 
+function syncContextOnResume(): void {
+  if (!hostConnected || contextSyncTimer !== null) return;
+  const delay = Math.max(inFlight ? 400 : 0, 400 - (Date.now() - lastContextSyncAt));
+  contextSyncTimer = window.setTimeout(() => {
+    contextSyncTimer = null;
+    if (inFlight) {
+      syncContextOnResume();
+      return;
+    }
+    lastContextSyncAt = Date.now();
+    void refreshSnapshot(undefined, true);
+  }, delay);
+}
+
+function syncVisibleContext(): void {
+  if (document.visibilityState === 'visible') syncContextOnResume();
+}
+
 app.ontoolinput = () => {
   statusNotice = '正在加载 Codex Monitor...';
   render(true);
@@ -1840,10 +1940,11 @@ app.ontoolresult = (result) => {
   statusNotice = '';
   if (result.structuredContent) {
     const nextSnap = result.structuredContent as MonitorSnapshot;
-    capturePinnedScope(nextSnap);
+    const hostChanged = capturePinnedScope(nextSnap);
     snapshot = nextSnap;
     render(true);
     syncPolling();
+    if (hostChanged) syncContextOnResume();
   }
 };
 
@@ -1854,10 +1955,18 @@ app.ontoolcancelled = () => {
 
 app.onhostcontextchanged = (ctx) => {
   applyThemeContext(ctx);
+  syncContextOnResume();
 };
 
 app.onteardown = async () => {
   clearPollTimer();
+  hostConnected = false;
+  if (contextSyncTimer !== null) {
+    window.clearTimeout(contextSyncTimer);
+    contextSyncTimer = null;
+  }
+  document.removeEventListener('visibilitychange', syncVisibleContext);
+  window.removeEventListener('focus', syncContextOnResume);
   inFlight = false;
   expandedSteps.clear();
   expandedDiffs.clear();
@@ -1868,8 +1977,12 @@ app.onteardown = async () => {
 async function init(): Promise<void> {
   render(true);
   await app.connect();
+  hostConnected = true;
+  document.addEventListener('visibilitychange', syncVisibleContext);
+  window.addEventListener('focus', syncContextOnResume);
   applyThemeContext(app.getHostContext());
   if (!snapshot.jobs || snapshot.jobs.length === 0) {
+    scopeInitialized = false;
     await refreshSnapshot(undefined, true);
   }
 }

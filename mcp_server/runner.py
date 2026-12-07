@@ -384,6 +384,14 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def _is_live_running(item: dict[str, Any]) -> bool:
+    return item.get("status") == "running" and not bool(item.get("orphaned", False))
+
+
+def _is_live_running_record(item: dict[str, Any]) -> bool:
+    return item.get("status") == "running" and str(item.get("job_id") or "") in _JOBS
+
+
 def _build_job_summary(item: dict[str, Any]) -> dict[str, Any]:
     job_id = item.get("job_id")
     live = _JOBS.get(job_id) if isinstance(job_id, str) else None
@@ -445,7 +453,7 @@ def _build_job_summary(item: dict[str, Any]) -> dict[str, Any]:
         "workspace_root": item.get("workspace_root"),
         "images_count": len(item.get("images") or []),
         "worktree": item.get("worktree", False),
-        "orphaned": bool(item.get("status") == "running" and (not isinstance(job_id, str) or job_id not in _JOBS)),
+        "orphaned": item.get("status") == "running" and not _is_live_running_record(item),
         "latest_step": _truncate(str(latest_detail or ""), 100),
         "total_added": total_added,
         "total_removed": total_removed,
@@ -1867,6 +1875,12 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
         disk_rec = _load_job_record(job_id)
         if disk_rec is None:
             return {"ok": False, "error": f"Unknown job_id: {job_id}"}
+        if disk_rec.get("status") == "running":
+            return {
+                "ok": False,
+                "status": disk_rec["status"],
+                "error": "Job is orphaned (previous MCP server exited); delete or resume by thread_id instead",
+            }
         return {"ok": False, "status": disk_rec.get("status"), "error": "Job is not running in this process"}
 
     if rec["status"] != "running":
@@ -1900,7 +1914,9 @@ def _read_cached_summary(path: Path) -> dict[str, Any] | None:
     cached = _SUMMARY_CACHE.get(path.stem)
     if cached and cached[:2] == (stat.st_mtime_ns, stat.st_size):
         _SUMMARY_CACHE.move_to_end(path.stem)
-        return dict(cached[2])
+        summary = dict(cached[2])
+        summary["orphaned"] = summary.get("status") == "running" and not _is_live_running_record(summary)
+        return summary
     try:
         item = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
@@ -2061,7 +2077,7 @@ def _filter_and_sort_summaries(
         ]
     items.sort(
         key=lambda item: (
-            item.get("status") == "running" and not item.get("orphaned", False),
+            _is_live_running(item),
             bool(item.get("pinned", False)),
             _started_at_value(item),
         ),
@@ -2105,9 +2121,7 @@ def get_session_stats(summaries: list[dict[str, Any]] | None = None) -> dict[str
         "active_count": len(jobs) - archived_count,
         "archived_count": archived_count,
         "pinned_count": sum(bool(job.get("pinned", False)) for job in jobs),
-        "running_count": sum(
-            job.get("status") == "running" and not job.get("orphaned", False) for job in jobs
-        ),
+        "running_count": sum(_is_live_running(job) for job in jobs),
         "total_bytes": total_bytes,
     }
 
@@ -2164,7 +2178,7 @@ def update_job_metadata(
 def delete_job_files(job_id: str) -> bool:
     _validate_job_id(job_id)
     rec = _load_job_record(job_id)
-    if rec is not None and rec.get("status") == "running":
+    if rec is not None and _is_live_running_record(rec):
         raise ValueError("Cannot delete a running job")
     removed = False
     for suffix in (".json", ".md"):
@@ -2188,7 +2202,7 @@ def apply_session_retention(policy: dict[str, Any] | None = None) -> dict[str, i
     candidates = [
         item
         for item in _all_job_summaries()
-        if item.get("status") != "running" and not item.get("pinned", False)
+        if not _is_live_running(item) and not item.get("pinned", False)
     ]
     if mode == "auto_archive":
         candidates = [item for item in candidates if not item.get("archived", False)]
@@ -2259,7 +2273,7 @@ def manage_sessions(
         base = _normalize_cwd_filter(cwd_filter)
         records = [item for item in _all_job_summaries() if _matches_cwd(item, base)]
         for item in records:
-            if item.get("status") == "running" or item.get("pinned", False):
+            if _is_live_running(item) or item.get("pinned", False):
                 continue
             archived = bool(item.get("archived", False))
             if action == "archive_completed":
@@ -2287,23 +2301,50 @@ def get_monitor_snapshot(
     conversation_id: str | None = None,
     root_conversation_id: str | None = None,
     scope: str | None = None,
+    host_conversation_id: str | None = None,
+    host_root_conversation_id: str | None = None,
+    host_workspace_cwd: str | None = None,
 ) -> dict[str, Any]:
     """Return full rich payload for the Codex Monitor MCP App UI."""
+    norm_host_conv = (
+        host_conversation_id.strip()
+        if isinstance(host_conversation_id, str) and host_conversation_id.strip()
+        else None
+    )
+    norm_host_root_conv = (
+        host_root_conversation_id.strip()
+        if isinstance(host_root_conversation_id, str) and host_root_conversation_id.strip()
+        else None
+    )
+    norm_host_cwd = (
+        _resolve_canonical_workspace(host_workspace_cwd.strip())
+        if isinstance(host_workspace_cwd, str) and host_workspace_cwd.strip()
+        else None
+    )
+    norm_scope_cwd = (
+        _resolve_canonical_workspace(cwd_filter.strip())
+        if isinstance(cwd_filter, str) and cwd_filter.strip()
+        else None
+    )
+    filter_cwd = norm_scope_cwd or (norm_host_cwd if scope in (None, "workspace") else None)
+    resolved_scope = scope or (
+        "conversation" if (conversation_id or root_conversation_id) else ("workspace" if filter_cwd else "all")
+    )
     all_summaries = _all_job_summaries()
     jobs = _filter_and_sort_summaries(
         all_summaries,
         limit=limit,
         include_archived=include_archived,
-        cwd_filter=cwd_filter,
+        cwd_filter=filter_cwd,
         conversation_id=conversation_id,
         root_conversation_id=root_conversation_id,
-        scope=scope,
+        scope=resolved_scope,
         search=search,
     )
     selected_id = job_id
     if not selected_id and jobs:
         selected_id = next(
-            (job["job_id"] for job in jobs if job.get("status") == "running" and not job.get("orphaned")),
+            (job["job_id"] for job in jobs if _is_live_running(job)),
             jobs[0].get("job_id"),
         )
     selected = _load_job_record(selected_id) if selected_id else None
@@ -2312,7 +2353,7 @@ def get_monitor_snapshot(
         selected.setdefault("pinned", False)
         selected.setdefault("archived", False)
         selected["orphaned"] = bool(
-            selected.get("status") == "running" and selected_id not in _JOBS
+            selected.get("status") == "running" and not _is_live_running_record(selected)
         )
         selected["changed_files"] = [
             dict(changed) if isinstance(changed, dict) else changed
@@ -2329,13 +2370,9 @@ def get_monitor_snapshot(
             if ts_val >= latest_by_cwd.get(eff, -1.0):
                 latest_by_cwd[eff] = ts_val
     workspaces = [p for p, _ in sorted(latest_by_cwd.items(), key=lambda kv: kv[1], reverse=True)]
-    norm_scope_cwd = (
-        _resolve_canonical_workspace(cwd_filter)
-        if isinstance(cwd_filter, str) and cwd_filter.strip()
-        else None
-    )
-    if norm_scope_cwd and norm_scope_cwd not in workspaces:
-        workspaces.insert(0, norm_scope_cwd)
+    for cwd in (norm_host_cwd, norm_scope_cwd):
+        if cwd and cwd not in workspaces:
+            workspaces.insert(0, cwd)
     home = Path.home().resolve()
     skip_parents = {
         home,
@@ -2358,9 +2395,6 @@ def get_monitor_snapshot(
         p_str = str(parent)
         if count >= 2 and p_str not in workspaces:
             workspaces.append(p_str)
-    resolved_scope = scope or (
-        "conversation" if (conversation_id or root_conversation_id) else ("workspace" if norm_scope_cwd else "all")
-    )
     return {
         "jobs": jobs,
         "selected_job_id": selected_id,
@@ -2369,6 +2403,9 @@ def get_monitor_snapshot(
         "scope": resolved_scope,
         "scope_conversation_id": conversation_id,
         "scope_root_conversation_id": root_conversation_id,
-        "scope_workspace_cwd": norm_scope_cwd,
+        "scope_workspace_cwd": norm_scope_cwd or norm_host_cwd,
+        "host_conversation_id": norm_host_conv,
+        "host_root_conversation_id": norm_host_root_conv,
+        "host_workspace_cwd": norm_host_cwd,
         "workspaces": workspaces,
     }

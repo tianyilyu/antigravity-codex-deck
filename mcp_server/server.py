@@ -598,12 +598,14 @@ async def codex_monitor(
     ctx: Context | None = None,
 ) -> CallToolResult:
     """Open or update the Codex Monitor MCP App view."""
+    host_conv_id, _, host_root_conv_id = _resolve_conversation_context(ctx)
+    host_cwd = await _resolve_workspace_cwd(ctx, None)
     conv_id, _, root_conv_id = _resolve_conversation_context(
         ctx,
         conversation_id=conversation_id,
         root_conversation_id=root_conversation_id,
     )
-    resolved_cwd = await _resolve_workspace_cwd(ctx, cwd_filter)
+    resolved_cwd = cwd_filter.strip() if cwd_filter and cwd_filter.strip() else (host_cwd if scope != "all" else None)
     snap = _with_app_metadata(
         get_monitor_snapshot(
             job_id=job_id,
@@ -611,6 +613,9 @@ async def codex_monitor(
             conversation_id=conv_id,
             root_conversation_id=root_conv_id,
             scope=scope,
+            host_conversation_id=host_conv_id,
+            host_root_conversation_id=host_root_conv_id,
+            host_workspace_cwd=host_cwd,
         )
     )
     return CallToolResult(
@@ -630,14 +635,17 @@ async def codex_monitor_snapshot(
     root_conversation_id: str | None = None,
     scope: Literal["conversation", "workspace", "all"] | None = None,
     ctx: Context | None = None,
+    follow_host: bool = False,
 ) -> CallToolResult:
     """App-only tool for polling live Codex job state and full event logs."""
+    host_conv_id, _, host_root_conv_id = _resolve_conversation_context(ctx)
+    host_cwd = await _resolve_workspace_cwd(ctx, None)
     conv_id, _, root_conv_id = _resolve_conversation_context(
         ctx,
-        conversation_id=conversation_id,
-        root_conversation_id=root_conversation_id,
+        conversation_id=(host_conv_id or conversation_id) if follow_host else conversation_id,
+        root_conversation_id=(host_root_conv_id or root_conversation_id) if follow_host else root_conversation_id,
     )
-    resolved_cwd = await _resolve_workspace_cwd(ctx, cwd_filter) if scope == "workspace" or cwd_filter else None
+    resolved_cwd = cwd_filter.strip() if cwd_filter and cwd_filter.strip() else (host_cwd if scope != "all" else None)
     snap = _with_app_metadata(
         get_monitor_snapshot(
             job_id=job_id,
@@ -648,6 +656,9 @@ async def codex_monitor_snapshot(
             conversation_id=conv_id,
             root_conversation_id=root_conv_id,
             scope=scope,
+            host_conversation_id=host_conv_id,
+            host_root_conversation_id=host_root_conv_id,
+            host_workspace_cwd=host_cwd,
         )
     )
     return CallToolResult(

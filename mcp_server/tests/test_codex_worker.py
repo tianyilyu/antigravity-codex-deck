@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 MCP_DIR = Path(__file__).resolve().parents[1]
@@ -146,6 +147,7 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         archived: bool = False,
         batch_id: str | None = None,
         role: str | None = None,
+        orphaned: bool = False,
     ) -> dict[str, object]:
         job = runner._new_job_record(
             "codex_start", Path(cwd), None, None, None, title=title, batch_id=batch_id, role=role
@@ -156,6 +158,8 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         job["pinned"] = pinned
         job["archived"] = archived
         runner._persist_job(job)
+        if orphaned:
+            runner._JOBS.pop(str(job["job_id"]))
         return job
 
     @staticmethod
@@ -235,6 +239,7 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["type"] for e in entrypoints], ["aux_pane", "global"])
 
         self.assertEqual(tools["codex_monitor_snapshot"].meta["ui"]["visibility"], ["app"])
+        self.assertFalse(tools["codex_monitor_snapshot"].input_schema["properties"]["follow_host"]["default"])
         self.assertEqual(tools["codex_app_cancel"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_app_manage_sessions"].meta["ui"]["visibility"], ["app"])
         self.assertEqual(tools["codex_app_steer"].meta["ui"]["visibility"], ["app"])
@@ -1126,6 +1131,88 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((runner.JOBS_DIR / f"{recent_id}.json").exists())
         self.assertNotIn(recent_id, runner._SUMMARY_CACHE)
 
+    def test_orphaned_job_status_archive_and_delete_protect_live_jobs(self) -> None:
+        live = self._create_job(status="running", started_at=runner.time.time() - 60)
+        orphan = self._create_job(status="running", orphaned=True)
+        live_id = str(live["job_id"])
+        orphan_id = str(orphan["job_id"])
+        self.assertFalse(runner._SUMMARY_CACHE[orphan_id][2]["orphaned"])
+        snapshot = runner.get_monitor_snapshot(scope="all")
+        self.assertEqual(snapshot["selected_job_id"], live_id)
+        self.assertFalse(snapshot["selected_job"]["orphaned"])
+        self.assertTrue(next(job for job in snapshot["jobs"] if job["job_id"] == orphan_id)["orphaned"])
+        self.assertEqual(snapshot["session_stats"]["running_count"], 1)
+        self.assertTrue(runner.get_monitor_snapshot(orphan_id)["selected_job"]["orphaned"])
+
+        runner.manage_sessions("archive", job_id=orphan_id)
+        archived = runner.get_monitor_snapshot(orphan_id)["selected_job"]
+        self.assertTrue(archived["archived"])
+        self.assertTrue(archived["orphaned"])
+        self.assertNotIn(orphan_id, runner._JOBS)
+        self.assertEqual(runner.manage_sessions("delete", job_id=orphan_id)["deleted"], 1)
+        self.assertNotIn(orphan_id, runner._SUMMARY_CACHE)
+        for suffix in (".json", ".md"):
+            self.assertFalse((runner.JOBS_DIR / f"{orphan_id}{suffix}").exists())
+            self.assertTrue((runner.JOBS_DIR / f"{live_id}{suffix}").exists())
+        with self.assertRaisesRegex(ValueError, "^Cannot delete a running job$"):
+            runner.delete_job_files(live_id)
+        self.assertIs(runner._JOBS[live_id], live)
+
+    def test_bulk_session_actions_clean_orphaned_jobs_and_protect_live_and_pinned(self) -> None:
+        for action in ("archive_completed", "clear_archived", "clear_completed"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as workspace:
+                archived = action == "clear_archived"
+                orphan = self._create_job(cwd=workspace, status="running", archived=archived, orphaned=True)
+                pinned = self._create_job(cwd=workspace, status="running", pinned=True, archived=archived, orphaned=True)
+                live = self._create_job(cwd=workspace, status="running", archived=archived)
+                outside = self._create_job(status="running", archived=archived, orphaned=True)
+                result = runner.manage_sessions(action, cwd_filter=workspace)
+                if action == "archive_completed":
+                    self.assertEqual(result["archived"], 1)
+                    record = runner._load_job_record(str(orphan["job_id"]))
+                    self.assertTrue(record["archived"])
+                    self.assertEqual(record["status"], "running")
+                    self.assertNotIn(str(orphan["job_id"]), runner._JOBS)
+                else:
+                    self.assertEqual(result["deleted"], 1)
+                    self.assertIsNone(runner._load_job_record(str(orphan["job_id"])))
+                for protected in (pinned, live, outside):
+                    record = runner._load_job_record(str(protected["job_id"]))
+                    self.assertIsNotNone(record)
+                    self.assertEqual(record["archived"], archived)
+                self.assertIn(str(live["job_id"]), runner._JOBS)
+
+    def test_retention_archives_and_prunes_orphaned_jobs(self) -> None:
+        old = runner.time.time() - 30 * 86400
+        orphan = self._create_job(status="running", started_at=old, orphaned=True)
+        pinned = self._create_job(status="running", started_at=old, pinned=True, orphaned=True)
+        live = self._create_job(status="running", started_at=old)
+        policy = {"retention_mode": "keep_all", "retention_keep": 5, "retention_days": 14}
+        self.assertEqual(runner.apply_session_retention(policy), {"archived": 0, "deleted": 0})
+        policy["retention_mode"] = "auto_archive"
+        self.assertEqual(runner.apply_session_retention(policy), {"archived": 1, "deleted": 0})
+        record = runner._load_job_record(str(orphan["job_id"]))
+        self.assertTrue(record["archived"])
+        self.assertNotIn(str(orphan["job_id"]), runner._JOBS)
+        policy["retention_mode"] = "auto_prune"
+        self.assertEqual(runner.apply_session_retention(policy), {"archived": 0, "deleted": 1})
+        self.assertIsNone(runner._load_job_record(str(orphan["job_id"])))
+        for protected in (pinned, live):
+            record = runner._load_job_record(str(protected["job_id"]))
+            self.assertEqual(record["status"], "running")
+            self.assertFalse(record["archived"])
+        self.assertIn(str(live["job_id"]), runner._JOBS)
+
+    async def test_cancel_orphaned_job_returns_resume_or_delete_error(self) -> None:
+        orphan = self._create_job(status="running", orphaned=True)
+        result = await runner.cancel_job(str(orphan["job_id"]))
+        self.assertEqual(result, {
+            "ok": False,
+            "status": "running",
+            "error": "Job is orphaned (previous MCP server exited); delete or resume by thread_id instead",
+        })
+        self.assertEqual(runner._load_job_record(str(orphan["job_id"]))["status"], "running")
+
     def test_session_filtering_and_stats_count_job_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "workspace"
@@ -1305,6 +1392,133 @@ class CodexWorkerTests(unittest.IsolatedAsyncioTestCase):
             steps, summary, _ = runner._rollout_steps("019b1111-2222-3333-4444-555566667777", sessions)
             self.assertIn("\n- Line A\n- Line B", summary)
             self.assertEqual(steps[1]["meta"]["exit_code"], 0)
+
+    def test_monitor_snapshot_normalizes_host_fields_and_workspace_fallback(self) -> None:
+        workspace = str((runner.JOBS_DIR / "host").resolve())
+        inside = self._create_job(cwd=workspace)
+        outside = self._create_job(cwd=str(runner.JOBS_DIR / "other"))
+        snapshot = runner.get_monitor_snapshot(
+            scope="all",
+            host_conversation_id="  host-conv  ",
+            host_root_conversation_id="  host-root  ",
+            host_workspace_cwd=f"  {workspace}  ",
+        )
+        self.assertEqual(snapshot["host_conversation_id"], "host-conv")
+        self.assertEqual(snapshot["host_root_conversation_id"], "host-root")
+        self.assertEqual(snapshot["host_workspace_cwd"], workspace)
+        self.assertEqual(snapshot["scope_workspace_cwd"], workspace)
+        self.assertEqual({job["job_id"] for job in snapshot["jobs"]}, {inside["job_id"], outside["job_id"]})
+        snapshot = runner.get_monitor_snapshot(host_workspace_cwd=workspace)
+        self.assertEqual(snapshot["scope"], "workspace")
+        self.assertEqual([job["job_id"] for job in snapshot["jobs"]], [inside["job_id"]])
+
+    async def test_monitor_tools_report_live_host_context_in_every_scope(self) -> None:
+        workspace = str((runner.JOBS_DIR / "host").resolve())
+        host_job = self._create_job(cwd=workspace)
+        host_job.update(conversation_id="host-conv", root_conversation_id="host-root")
+        runner._persist_job(host_job)
+        other_job = self._create_job(cwd=str(runner.JOBS_DIR / "other"))
+        ctx = SimpleNamespace(request_context=SimpleNamespace(meta={
+            "antigravity.google/conversation_id": "host-conv",
+            "antigravity.google/root_conversation_id": "host-root",
+            "antigravity.google/cwd": workspace,
+        }))
+        with mock.patch.object(server, "_with_app_metadata", side_effect=lambda payload: payload):
+            for tool in (server.codex_monitor, server.codex_monitor_snapshot):
+                for scope in (None, "all", "workspace", "conversation"):
+                    with self.subTest(tool=tool.__name__, scope=scope):
+                        snapshot = (await tool(scope=scope, ctx=ctx)).structured_content
+                        self.assertEqual(snapshot["host_conversation_id"], "host-conv")
+                        self.assertEqual(snapshot["host_root_conversation_id"], "host-root")
+                        self.assertEqual(snapshot["host_workspace_cwd"], workspace)
+                        self.assertEqual(snapshot["scope_workspace_cwd"], workspace)
+                        self.assertEqual(snapshot["scope"], scope or "conversation")
+                        expected = {host_job["job_id"], other_job["job_id"]} if scope == "all" else {host_job["job_id"]}
+                        self.assertEqual({job["job_id"] for job in snapshot["jobs"]}, expected)
+
+    async def test_monitor_snapshot_initial_scope_and_follow_use_live_workspace_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "host project"
+            next_workspace = Path(temp) / "next project"
+            workspace.mkdir()
+            next_workspace.mkdir()
+            self._create_job(cwd=str(runner.JOBS_DIR / "newest-global-workspace"))
+            list_roots = mock.AsyncMock(return_value=SimpleNamespace(roots=[SimpleNamespace(uri=workspace.as_uri())]))
+            ctx = SimpleNamespace(session=SimpleNamespace(list_roots=list_roots))
+            with mock.patch.object(server, "_with_app_metadata", side_effect=lambda payload: payload):
+                snapshot = (await server.codex_monitor_snapshot(follow_host=True, ctx=ctx)).structured_content
+                self.assertEqual(snapshot["scope"], "workspace")
+                self.assertEqual(snapshot["scope_workspace_cwd"], str(workspace.resolve()))
+                self.assertEqual(snapshot["host_workspace_cwd"], str(workspace.resolve()))
+                self.assertIsNone(snapshot["host_conversation_id"])
+                self.assertEqual(snapshot["jobs"], [])
+                next_job = self._create_job(cwd=str(next_workspace))
+                list_roots.return_value = SimpleNamespace(roots=[SimpleNamespace(uri=next_workspace.as_uri())])
+                snapshot = (await server.codex_monitor_snapshot(scope="workspace", follow_host=True, ctx=ctx)).structured_content
+                self.assertEqual(snapshot["host_workspace_cwd"], str(next_workspace.resolve()))
+                self.assertEqual(snapshot["scope_workspace_cwd"], str(next_workspace.resolve()))
+                self.assertEqual(snapshot["selected_job_id"], next_job["job_id"])
+                self.assertEqual([job["job_id"] for job in snapshot["jobs"]], [next_job["job_id"]])
+            self.assertEqual(list_roots.await_count, 2)
+
+    async def test_monitor_snapshot_follows_host_changes_and_respects_explicit_workspace(self) -> None:
+        workspace_a = str((runner.JOBS_DIR / "workspace-a").resolve())
+        workspace_b = str((runner.JOBS_DIR / "workspace-b").resolve())
+        job_a = self._create_job(cwd=workspace_a)
+        job_b = self._create_job(cwd=workspace_b)
+        for job, conv in ((job_a, "conv-a"), (job_b, "conv-b")):
+            job.update(conversation_id=conv, root_conversation_id=conv)
+            runner._persist_job(job)
+        ctx = SimpleNamespace(request_context=SimpleNamespace(meta={
+            "conversation_id": "conv-a", "root_conversation_id": "conv-a", "cwd": workspace_a,
+        }))
+        with mock.patch.object(server, "_with_app_metadata", side_effect=lambda payload: payload):
+            initial = (await server.codex_monitor_snapshot(follow_host=True, ctx=ctx)).structured_content
+            self.assertEqual(initial["scope"], "conversation")
+            self.assertEqual(initial["selected_job_id"], job_a["job_id"])
+            ctx.request_context.meta = {"conversation_id": "conv-b", "root_conversation_id": "conv-b", "cwd": workspace_b}
+            for scope in (None, "conversation", "workspace"):
+                with self.subTest(scope=scope):
+                    snapshot = (await server.codex_monitor_snapshot(
+                        scope=scope, conversation_id="conv-a", root_conversation_id="conv-a", follow_host=True, ctx=ctx,
+                    )).structured_content
+                    self.assertEqual(snapshot["host_conversation_id"], "conv-b")
+                    self.assertEqual(snapshot["host_root_conversation_id"], "conv-b")
+                    self.assertEqual(snapshot["host_workspace_cwd"], workspace_b)
+                    self.assertEqual(snapshot["scope_conversation_id"], "conv-b")
+                    self.assertEqual(snapshot["scope_root_conversation_id"], "conv-b")
+                    self.assertEqual(snapshot["scope_workspace_cwd"], workspace_b)
+                    self.assertEqual([job["job_id"] for job in snapshot["jobs"]], [job_b["job_id"]])
+                    self.assertEqual(snapshot["selected_job_id"], job_b["job_id"])
+            explicit = (await server.codex_monitor_snapshot(
+                scope="workspace", cwd_filter=workspace_a, follow_host=True, ctx=ctx,
+            )).structured_content
+            self.assertEqual(explicit["host_workspace_cwd"], workspace_b)
+            self.assertEqual(explicit["scope_workspace_cwd"], workspace_a)
+            self.assertEqual(explicit["selected_job_id"], job_a["job_id"])
+
+            for tool in (server.codex_monitor, server.codex_monitor_snapshot):
+                with self.subTest(explicit_tool=tool.__name__):
+                    explicit = (await tool(
+                        job_id=str(job_a["job_id"]), scope="conversation", cwd_filter=workspace_a,
+                        conversation_id="conv-a", root_conversation_id="conv-a", ctx=ctx,
+                    )).structured_content
+                    self.assertEqual(explicit["host_conversation_id"], "conv-b")
+                    self.assertEqual(explicit["host_workspace_cwd"], workspace_b)
+                    self.assertEqual(explicit["scope_conversation_id"], "conv-a")
+                    self.assertEqual(explicit["scope_root_conversation_id"], "conv-a")
+                    self.assertEqual(explicit["scope_workspace_cwd"], workspace_a)
+                    self.assertEqual(explicit["selected_job_id"], job_a["job_id"])
+                    self.assertEqual([job["job_id"] for job in explicit["jobs"]], [job_a["job_id"]])
+            fallback = (await server.codex_monitor_snapshot(
+                conversation_id="conv-a", root_conversation_id="conv-a", cwd_filter=workspace_a, follow_host=True,
+            )).structured_content
+            self.assertIsNone(fallback["host_conversation_id"])
+            self.assertIsNone(fallback["host_workspace_cwd"])
+            self.assertEqual(fallback["selected_job_id"], job_a["job_id"])
+            empty = (await server.codex_monitor_snapshot(follow_host=True)).structured_content
+            self.assertEqual(empty["scope"], "all")
+            self.assertEqual(len(empty["jobs"]), 2)
 
     async def test_v23_conversation_scoping_meta_extraction_and_inheritance(self) -> None:
         job_a = self._create_job(title="Chat A Main", cwd="/tmp")
