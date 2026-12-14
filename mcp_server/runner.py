@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shutil
-import sys
 import tempfile
 import time
 import uuid
@@ -54,6 +53,7 @@ SESSION_POLICY_FILE = Path(
 _JOB_ID_RE = re.compile(r"^[0-9a-f]{12,32}$")
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 STREAM_LINE_LIMIT = 4 * 1024 * 1024
+MAX_STDERR_BYTES = 64 * 1024
 MAX_RECENT_EVENTS = 30
 MAX_FULL_EVENTS = 120
 MAX_DETAIL_CHARS = 4096
@@ -389,7 +389,13 @@ def _is_live_running(item: dict[str, Any]) -> bool:
 
 
 def _is_live_running_record(item: dict[str, Any]) -> bool:
-    return item.get("status") == "running" and str(item.get("job_id") or "") in _JOBS
+    job_id = str(item.get("job_id") or "")
+    task = _TASKS.get(job_id)
+    return (
+        job_id in _PROCS
+        or (task is not None and not task.done())
+        or (item.get("status") == "running" and job_id in _JOBS)
+    )
 
 
 def _build_job_summary(item: dict[str, Any]) -> dict[str, Any]:
@@ -504,9 +510,23 @@ def _persist_job(job: dict[str, Any], *, force: bool = True) -> None:
         (payload.get("finished_at") or time.time()) - payload["started_at"], 2
     )
     _atomic_write(JOBS_DIR / f"{job['job_id']}.json", json.dumps(payload, ensure_ascii=False, indent=2))
-    _atomic_write(JOBS_DIR / f"{job['job_id']}.md", _render_markdown_log(payload))
     job["_last_persisted_mono"] = now
     _cache_job_summary(job)
+    try:
+        _atomic_write(JOBS_DIR / f"{job['job_id']}.md", _render_markdown_log(payload))
+    except Exception as exc:
+        warning = f"Markdown export warning: {exc}"
+        if warning not in job.get("errors", []):
+            _append_job_error(job, warning)
+            payload["errors"] = list(job["errors"])
+            try:
+                _atomic_write(
+                    JOBS_DIR / f"{job['job_id']}.json",
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                )
+                _cache_job_summary(job)
+            except Exception as rewrite_exc:
+                _append_job_error(job, f"JSON warning write-back failed: {rewrite_exc}")
 
 
 def _validate_session_policy(raw: Any, *, strict: bool) -> dict[str, Any]:
@@ -610,7 +630,7 @@ def _new_job_record(
         "parent_conversation_id": norm_parent_conv,
         "root_conversation_id": norm_root_conv,
         "worktree": worktree,
-        "sandbox": sandbox,
+        "sandbox": "read-only" if tool == "codex_review" else sandbox,
         "task_preview": _truncate(task_preview, MAX_PROMPT_CHARS, single_line=False) if task_preview else "",
         "directive_note": directive_note,
         "started_at": now,
@@ -629,8 +649,8 @@ def _new_job_record(
         "log_file": str(JOBS_DIR / f"{job_id}.json"),
         "md_log_file": str(JOBS_DIR / f"{job_id}.md"),
     }
-    _JOBS[job_id] = job
     _persist_job(job)
+    _JOBS[job_id] = job
     return job
 
 
@@ -1369,8 +1389,33 @@ async def _emit_progress(ctx: Any, step: int, message: str) -> None:
 async def _read_stderr(stream: asyncio.StreamReader | None) -> str:
     if stream is None:
         return ""
-    data = await stream.read()
-    return data.decode("utf-8", errors="replace").strip()
+    tail = bytearray()
+    while True:
+        try:
+            read = stream.read(8192)
+        except TypeError:  # Line-oriented readers without a sized read().
+            read = stream.readline()
+        chunk = await read
+        if not chunk:
+            break
+        tail.extend(chunk)
+        del tail[:-MAX_STDERR_BYTES]
+    return tail.decode("utf-8", errors="replace").strip()
+
+
+async def _terminate_process(proc: asyncio.subprocess.Process, deadline: float | None = None) -> None:
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    # Only grant a grace period within the remaining execution budget.
+    grace = 1.0 if deadline is None else max(0.0, min(1.0, deadline - time.monotonic()))
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
 
 
 async def _stream_codex_process(
@@ -1378,7 +1423,8 @@ async def _stream_codex_process(
     job: dict[str, Any],
     cwd: Path,
     ctx: Any,
-    timeout_sec: int,
+    deadline: float | None,
+    stdin_text: str | None,
 ) -> tuple[list[str], str, bool]:
     raw_lines: deque[str] = deque(maxlen=MAX_RAW_TAIL_LINES)
     last_message = ""
@@ -1453,24 +1499,41 @@ async def _stream_codex_process(
                 _persist_job(job, force=force_flush)
                 await _emit_progress(ctx, step_count, f"[{kind}] {short_detail}")
 
+    stderr_str = ""
     stderr_task = asyncio.create_task(_read_stderr(proc.stderr))
     try:
-        if timeout_sec and timeout_sec > 0:
-            await asyncio.wait_for(_consume_stdout(), timeout=timeout_sec)
-            await asyncio.wait_for(proc.wait(), timeout=15)
-        else:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        async with asyncio.timeout(remaining):
+            if stdin_text is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(stdin_text.encode("utf-8"))
+                    await proc.stdin.drain()
+                finally:
+                    proc.stdin.close()
             await _consume_stdout()
             await proc.wait()
-    except asyncio.TimeoutError:
+            stderr_str = await stderr_task
+    except TimeoutError:
         timed_out = True
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.wait()
+        await _terminate_process(proc, deadline)
+    finally:
+        stderr_task.cancel()
+        await asyncio.gather(stderr_task, return_exceptions=True)
 
-    stderr_str = await stderr_task
     job["summary"] = last_message
     return list(raw_lines), stderr_str, timed_out
+
+
+def _finish_job(job: dict[str, Any], status: str) -> None:
+    if job["status"] != "cancelled":
+        job["status"] = status
+    job["finished_at"] = time.time()
+    _persist_job(job)
+    try:
+        apply_session_retention()
+    except Exception as exc:
+        _append_job_error(job, f"Session retention warning: {exc}")
+        _persist_job(job)
 
 
 async def execute_codex_job(
@@ -1535,14 +1598,14 @@ async def execute_codex_job(
             if job.get(key) is None and value is not None:
                 job[key] = value
         job.setdefault("worktree", worktree)
-        job.setdefault("sandbox", sandbox)
+        if job.get("tool") == "codex_review":
+            job["sandbox"] = "read-only"
+        else:
+            job.setdefault("sandbox", sandbox)
 
     if not Path(CODEX_BIN).is_file():
-        job["status"] = "failed"
-        job["finished_at"] = time.time()
         _append_job_error(job, f"Codex binary not found at {CODEX_BIN}")
-        _persist_job(job)
-        apply_session_retention()
+        _finish_job(job, "failed")
         _evict_finished_jobs_from_memory()
         if tmp_dir is not None:
             tmp_dir.cleanup()
@@ -1556,6 +1619,7 @@ async def execute_codex_job(
 
     proc: asyncio.subprocess.Process | None = None
     try:
+        deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else None
         proc = await asyncio.create_subprocess_exec(
             CODEX_BIN,
             *args,
@@ -1568,48 +1632,42 @@ async def execute_codex_job(
         )
         _PROCS[job["job_id"]] = proc
 
-        if stdin_text is not None and proc.stdin is not None:
-            proc.stdin.write(stdin_text.encode("utf-8"))
-            await proc.stdin.drain()
-            proc.stdin.close()
-
-        raw_lines, stderr_str, timed_out = await _stream_codex_process(proc, job, cwd, ctx, timeout_sec)
-        job["exit_code"] = proc.returncode
-        job["finished_at"] = time.time()
-
-        if job["status"] == "cancelled":
-            pass
-        elif timed_out:
-            job["status"] = "timed_out"
-            _append_job_error(job, f"Codex execution timed out after {timeout_sec}s")
-        elif proc.returncode == 0:
-            job["status"] = "completed"
-        else:
-            job["status"] = "failed"
-            if stderr_str:
-                job["stderr_tail"] = stderr_str[-1500:]
+        raw_lines, stderr_str, timed_out = await _stream_codex_process(proc, job, cwd, ctx, deadline, stdin_text)
+        terminal_status = "timed_out" if timed_out else ("completed" if proc.returncode == 0 else "failed")
+        stderr_tail = stderr_str[-1500:] if terminal_status == "failed" else ""
+        warnings = [f"Codex execution timed out after {timeout_sec}s"] if timed_out else []
 
         if include_git_status:
-            git_stat, git_files, git_diff = await _collect_git_details(cwd)
-            if git_stat is not None:
-                job["git_status"] = git_stat
-            if git_files:
-                job["changed_files"] = git_files
-            if git_diff:
-                job["diff_preview"] = git_diff
+            try:
+                git_stat, git_files, git_diff = await _collect_git_details(cwd)
+                if git_stat is not None:
+                    job["git_status"] = git_stat
+                if git_files:
+                    job["changed_files"] = git_files
+                if git_diff:
+                    job["diff_preview"] = git_diff
+            except Exception as exc:
+                warnings.append(f"Git diagnostics warning: {exc}")
 
-        sessions_dir = (
-            Path(env["CODEX_HOME"]).expanduser() / "sessions"
-            if env and env.get("CODEX_HOME")
-            else CODEX_SESSIONS_DIR
-        )
-        _enrich_changed_files_from_rollout(job, sessions_dir=sessions_dir)
+        try:
+            sessions_dir = (
+                Path(env["CODEX_HOME"]).expanduser() / "sessions"
+                if env and env.get("CODEX_HOME")
+                else CODEX_SESSIONS_DIR
+            )
+            _enrich_changed_files_from_rollout(job, sessions_dir=sessions_dir)
+        except Exception as exc:
+            warnings.append(f"Rollout enrichment warning: {exc}")
 
-        if not job["summary"] and job["status"] == "completed" and raw_lines:
+        job["exit_code"] = proc.returncode
+        if stderr_tail:
+            job["stderr_tail"] = stderr_tail
+        for warning in warnings:
+            _append_job_error(job, warning)
+        if not job["summary"] and terminal_status == "completed" and raw_lines:
             job["raw_tail"] = "\n".join(raw_lines)[-1500:]
 
-        _persist_job(job)
-        apply_session_retention()
+        _finish_job(job, terminal_status)
 
         response: dict[str, Any] = {
             "ok": job["status"] == "completed",
@@ -1635,16 +1693,10 @@ async def execute_codex_job(
         if job.get("raw_tail"):
             response["raw_tail"] = job["raw_tail"]
         return response
-    except BaseException:
-        if proc is not None and proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                await proc.wait()
-        job["status"] = "cancelled" if isinstance(sys.exc_info()[1], asyncio.CancelledError) else "failed"
-        job["finished_at"] = time.time()
-        _persist_job(job)
-        apply_session_retention()
+    except BaseException as exc:
+        if proc is not None:
+            await _terminate_process(proc)
+        _finish_job(job, "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed")
         raise
     finally:
         _PROCS.pop(job["job_id"], None)
@@ -1748,6 +1800,8 @@ def start_codex_background_job(
 
     def _on_task_done(_task: asyncio.Task[Any], jid: str = job_id) -> None:
         _TASKS.pop(jid, None)
+        if _task.cancelled() and tmp_dir is not None:  # Cancelled before _runner started.
+            tmp_dir.cleanup()
         _evict_finished_jobs_from_memory()
 
     task = asyncio.create_task(_runner(), name=f"codex-job-{job_id}")
@@ -1769,13 +1823,14 @@ def _load_job_record(job_id: str) -> dict[str, Any] | None:
     if job_id in _JOBS:
         rec = dict(_JOBS[job_id])
         rec["elapsed_sec"] = round((rec.get("finished_at") or time.time()) - rec["started_at"], 2)
-        return rec
-    disk_path = (JOBS_DIR / f"{job_id}.json").resolve()
-    if disk_path.parent != JOBS_DIR.resolve():
-        return None
-    if disk_path.is_file():
-        return json.loads(disk_path.read_text(encoding="utf-8"))
-    return None
+    else:
+        disk_path = (JOBS_DIR / f"{job_id}.json").resolve()
+        if disk_path.parent != JOBS_DIR.resolve() or not disk_path.is_file():
+            return None
+        rec = json.loads(disk_path.read_text(encoding="utf-8"))
+    if rec.get("tool") == "codex_review":
+        rec["sandbox"] = "read-only"
+    return rec
 
 
 def get_job_status(job_id: str, tail_events: int = 10) -> dict[str, Any]:
@@ -1804,8 +1859,7 @@ async def wait_for_job(job_id: str, timeout_sec: int = 120) -> dict[str, Any]:
     task = _TASKS.get(job_id)
     if task is not None and not task.done():
         bounded = min(max(1, int(timeout_sec)), 150)
-        with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
-            await asyncio.wait_for(asyncio.shield(task), timeout=bounded)
+        await asyncio.wait([task], timeout=bounded)
     return get_job_status(job_id, tail_events=12)
 
 
@@ -1824,39 +1878,26 @@ async def wait_for_jobs(
     if wait_mode not in ("any", "all"):
         return {"ok": False, "error": f"Invalid wait_mode: {wait_mode}"}
 
-    snapshots = {job_id: get_job_status(job_id, tail_events=8) for job_id in valid_ids}
-    running = [job_id for job_id in valid_ids if snapshots[job_id].get("status") == "running"]
-    completed = [
-        job_id
-        for job_id in valid_ids
-        if snapshots[job_id].get("status") is not None
-        and snapshots[job_id].get("status") != "running"
-    ]
-    if (wait_mode == "any" and completed) or (wait_mode == "all" and not running):
-        return {
-            "ok": True,
-            "wait_mode": wait_mode,
-            "completed_job_ids": completed,
-            "running_job_ids": running,
-            "jobs": [get_job_status(job_id, tail_events=8) for job_id in valid_ids],
-        }
-
-    tasks = [
-        asyncio.shield(_TASKS[job_id])
-        for job_id in valid_ids
-        if job_id in _TASKS and not _TASKS[job_id].done()
-    ]
-    if tasks:
+    tasks = {jid: _TASKS[jid] for jid in valid_ids if jid in _TASKS and not _TASKS[jid].done()}
+    ready = wait_mode == "any" and any(
+        jid not in tasks and get_job_status(jid, tail_events=0).get("status") not in (None, "running")
+        for jid in valid_ids
+    )
+    if tasks and not ready:
         bounded_timeout = min(max(1, int(timeout_sec)), 150)
         await asyncio.wait(
-            tasks,
+            tasks.values(),
             timeout=bounded_timeout,
             return_when=asyncio.FIRST_COMPLETED if wait_mode == "any" else asyncio.ALL_COMPLETED,
         )
 
     jobs = [get_job_status(job_id, tail_events=8) for job_id in valid_ids]
-    completed = [job["job_id"] for job in jobs if job.get("status") not in (None, "running")]
-    running = [job["job_id"] for job in jobs if job.get("status") == "running"]
+    completed, running = [], []
+    for jid, job in zip(valid_ids, jobs):
+        if job.get("status") == "running" or (jid in tasks and not tasks[jid].done()):
+            running.append(jid)
+        elif job.get("status") is not None:
+            completed.append(jid)
     return {
         "ok": True,
         "wait_mode": wait_mode,
@@ -1887,23 +1928,16 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
         return {"ok": True, "job_id": job_id, "status": rec["status"], "message": "Job already finished"}
 
     rec["status"] = "cancelled"
-    if proc is not None and proc.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3)
-        except asyncio.TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
     if task is not None and not task.done():
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await task
+        await asyncio.wait([task])
+    elif proc is not None:
+        await _terminate_process(proc)
 
-    rec["finished_at"] = rec.get("finished_at") or time.time()
-    _persist_job(rec)
-    return get_job_status(job_id, tail_events=5)
-
+    if rec.get("finished_at") is None:
+        rec["finished_at"] = time.time()
+        _persist_job(rec)
+    return {**get_job_status(job_id, tail_events=5), "ok": True}
 
 
 def _read_cached_summary(path: Path) -> dict[str, Any] | None:
@@ -1934,7 +1968,7 @@ def _read_cached_summary(path: Path) -> dict[str, Any] | None:
 
 
 def lookup_thread_conversation(thread_id: str) -> dict[str, str | None]:
-    """Return stored conversation linkage from the newest job matching `thread_id`."""
+    """Inherit the newest conversation linkage and preserve a review thread's sandbox."""
     if not isinstance(thread_id, str) or not thread_id.strip():
         return {"conversation_id": None, "parent_conversation_id": None, "root_conversation_id": None}
     matches = [s for s in _all_job_summaries() if s.get("thread_id") == thread_id]
@@ -1946,6 +1980,7 @@ def lookup_thread_conversation(thread_id: str) -> dict[str, str | None]:
         "conversation_id": newest.get("conversation_id"),
         "parent_conversation_id": newest.get("parent_conversation_id"),
         "root_conversation_id": newest.get("root_conversation_id"),
+        **({"sandbox": "read-only"} if any(s.get("tool") == "codex_review" for s in matches) else {}),
     }
 
 
@@ -1974,7 +2009,7 @@ def _started_at_value(item: dict[str, Any]) -> float:
 
 
 def _normalize_cwd_filter(cwd_filter: str | None) -> Path | None:
-    return Path(cwd_filter).expanduser().resolve() if cwd_filter else None
+    return Path(_resolve_canonical_workspace(cwd_filter.strip())) if cwd_filter and cwd_filter.strip() else None
 
 
 def _matches_cwd(
@@ -2027,6 +2062,47 @@ def _matches_conversation(
     return rcid in (item_rcid, item_cid)
 
 
+def _filter_summaries(
+    summaries: list[dict[str, Any]],
+    *,
+    include_archived: bool = False,
+    cwd_filter: str | None = None,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    scope: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    items = [item for item in summaries if include_archived or not item.get("archived")]
+    if scope == "conversation" or (scope is None and (conversation_id or root_conversation_id)):
+        if not ((conversation_id or "").strip() or (root_conversation_id or "").strip()):
+            return []
+        items = [
+            item
+            for item in items
+            if _matches_conversation(
+                item,
+                conversation_id=conversation_id,
+                root_conversation_id=root_conversation_id,
+            )
+        ]
+    base = _normalize_cwd_filter(cwd_filter)
+    if base is not None:
+        repo_aliases = _repo_aliases_by_name(summaries)
+        items = [item for item in items if _matches_cwd(item, base, repo_aliases)]
+    elif scope == "workspace":
+        return []
+
+    if search:
+        needle = search.casefold()
+        fields = ("title", "job_id", "cwd", "role", "batch_id", "conversation_id")
+        items = [
+            item
+            for item in items
+            if any(needle in str(item.get(key) or "").casefold() for key in fields)
+        ]
+    return items
+
+
 def _filter_and_sort_summaries(
     summaries: list[dict[str, Any]],
     *,
@@ -2038,45 +2114,15 @@ def _filter_and_sort_summaries(
     scope: str | None = None,
     search: str | None = None,
 ) -> list[dict[str, Any]]:
-    items = list(summaries)
-    if not include_archived:
-        items = [item for item in items if not item.get("archived", False)]
-    repo_aliases = _repo_aliases_by_name(items)
-    if scope == "conversation":
-        items = [
-            item
-            for item in items
-            if _matches_conversation(
-                item,
-                conversation_id=conversation_id,
-                root_conversation_id=root_conversation_id,
-            )
-        ]
-    elif scope == "workspace":
-        base = _normalize_cwd_filter(cwd_filter)
-        items = [item for item in items if _matches_cwd(item, base, repo_aliases)] if base is not None else []
-    elif scope is None and (conversation_id or root_conversation_id):
-        items = [
-            item
-            for item in items
-            if _matches_conversation(
-                item,
-                conversation_id=conversation_id,
-                root_conversation_id=root_conversation_id,
-            )
-        ]
-    elif cwd_filter:
-        base = _normalize_cwd_filter(cwd_filter)
-        items = [item for item in items if _matches_cwd(item, base, repo_aliases)]
-
-    if search:
-        needle = search.casefold()
-        fields = ("title", "job_id", "cwd", "role", "batch_id", "conversation_id")
-        items = [
-            item
-            for item in items
-            if any(needle in str(item.get(key) or "").casefold() for key in fields)
-        ]
+    items = _filter_summaries(
+        summaries,
+        include_archived=include_archived,
+        cwd_filter=cwd_filter,
+        conversation_id=conversation_id,
+        root_conversation_id=root_conversation_id,
+        scope=scope,
+        search=search,
+    )
     items.sort(
         key=lambda item: (
             _is_live_running(item),
@@ -2180,7 +2226,7 @@ def update_job_metadata(
 def delete_job_files(job_id: str) -> bool:
     _validate_job_id(job_id)
     rec = _load_job_record(job_id)
-    if rec is not None and _is_live_running_record(rec):
+    if _is_live_running_record(rec or {"job_id": job_id}):
         raise ValueError("Cannot delete a running job")
     removed = False
     for suffix in (".json", ".md"):
@@ -2204,7 +2250,7 @@ def apply_session_retention(policy: dict[str, Any] | None = None) -> dict[str, i
     candidates = [
         item
         for item in _all_job_summaries()
-        if not _is_live_running(item) and not item.get("pinned", False)
+        if not _is_live_running_record(item) and not item.get("pinned", False)
     ]
     if mode == "auto_archive":
         candidates = [item for item in candidates if not item.get("archived", False)]
@@ -2233,6 +2279,10 @@ def manage_sessions(
     retention_keep: int | None = None,
     retention_days: int | None = None,
     cwd_filter: str | None = None,
+    scope: str | None = None,
+    conversation_id: str | None = None,
+    root_conversation_id: str | None = None,
+    search: str | None = None,
 ) -> dict[str, Any]:
     actions = {
         "pin", "unpin", "rename", "archive", "unarchive", "delete",
@@ -2272,21 +2322,24 @@ def manage_sessions(
         counts.update(apply_session_retention())
         counts["updated"] = counts["archived"]
     else:
-        base = _normalize_cwd_filter(cwd_filter)
-        records = [item for item in _all_job_summaries() if _matches_cwd(item, base)]
+        records = _filter_summaries(
+            _all_job_summaries(),
+            include_archived=action == "clear_archived",
+            cwd_filter=cwd_filter,
+            scope=scope,
+            conversation_id=conversation_id,
+            root_conversation_id=root_conversation_id,
+            search=search,
+        )
         for item in records:
-            if _is_live_running(item) or item.get("pinned", False):
+            if _is_live_running_record(item) or item.get("pinned"):
                 continue
-            archived = bool(item.get("archived", False))
+            if action == "clear_archived" and not item.get("archived"):
+                continue
             if action == "archive_completed":
-                if archived:
-                    continue
                 update_job_metadata(str(item["job_id"]), archived=True)
                 counts["updated"] += 1
                 counts["archived"] += 1
-            elif action == "clear_archived":
-                if archived:
-                    counts["deleted"] += int(delete_job_files(str(item["job_id"])))
             else:
                 counts["deleted"] += int(delete_job_files(str(item["job_id"])))
     response.update(counts)
@@ -2328,10 +2381,10 @@ def get_monitor_snapshot(
         if isinstance(cwd_filter, str) and cwd_filter.strip()
         else None
     )
-    filter_cwd = norm_scope_cwd or (norm_host_cwd if scope in (None, "workspace") else None)
     resolved_scope = scope or (
-        "conversation" if (conversation_id or root_conversation_id) else ("workspace" if filter_cwd else "all")
+        "conversation" if (conversation_id or root_conversation_id) else ("workspace" if norm_scope_cwd or norm_host_cwd else "all")
     )
+    filter_cwd = norm_scope_cwd or (norm_host_cwd if resolved_scope == "workspace" else None)
     all_summaries = _all_job_summaries()
     jobs = _filter_and_sort_summaries(
         all_summaries,

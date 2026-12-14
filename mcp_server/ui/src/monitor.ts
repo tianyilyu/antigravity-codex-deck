@@ -149,7 +149,16 @@ interface ConversationSummary {
   latest_started_at: number;
 }
 
-interface MonitorSnapshot {
+interface ActionResult {
+  ok?: boolean;
+  error?: string;
+  status?: string;
+}
+
+interface MonitorSnapshot extends ActionResult {
+  cancel_result?: ActionResult;
+  steer_result?: ActionResult;
+  session_action?: ActionResult & { archived?: number; deleted?: number };
   jobs?: JobSummary[];
   conversations?: ConversationSummary[];
   selected_job_id?: string | null;
@@ -176,7 +185,8 @@ const app = new App({ name: 'Codex Monitor', version: '1.1.0' });
 
 let snapshot: MonitorSnapshot = { jobs: [], selected_job_id: null, selected_job: null };
 let pollTimer: number | null = null;
-let inFlight = false;
+let pollInFlight: symbol | null = null;
+let actionInFlight = false;
 let steerDraft = '';
 let statusNotice = '';
 let filterMode: FilterMode = 'all';
@@ -653,13 +663,11 @@ function appendScopeArgs(args: Record<string, unknown>, forSnapshot = true): voi
     return;
   }
   if (forSnapshot) args.follow_host = !manualWorkspaceOverride && !manualScopeOverride;
-  const effectiveScope: ScopeMode =
-    scopeMode === 'conversation' && !pinnedConversationId && !pinnedRootConversationId ? 'all' : scopeMode;
-  args.scope = effectiveScope;
-  if (effectiveScope === 'conversation') {
+  args.scope = scopeMode;
+  if (scopeMode === 'conversation') {
     if (pinnedConversationId) args.conversation_id = pinnedConversationId;
     if (pinnedRootConversationId) args.root_conversation_id = pinnedRootConversationId;
-  } else if (effectiveScope === 'workspace') {
+  } else if (scopeMode === 'workspace') {
     const ws = manualWorkspaceOverride || !forSnapshot || !snapshot.host_workspace_cwd
       ? pinnedWorkspaceCwd || lastHostWorkspaceCwd || knownWorkspaces[0]
       : null;
@@ -667,32 +675,53 @@ function appendScopeArgs(args: Record<string, unknown>, forSnapshot = true): voi
   }
 }
 
-async function callMonitorTool(name: string, args: Record<string, unknown>) {
+function sessionFilters(forSnapshot: boolean): Record<string, unknown> {
+  const args: Record<string, unknown> = {
+    include_archived: sessionIncludeArchived,
+    limit: showSessionManager ? 60 : 30,
+  };
+  const cwd = activeCwdFilter();
+  if (cwd) args.cwd_filter = cwd;
+  if (sessionSearch.trim()) args.search = sessionSearch.trim();
+  appendScopeArgs(args, forSnapshot);
+  return args;
+}
+
+function bulkScopeLabel(args: Record<string, unknown>): string {
+  const filters = [];
+  if (args.scope === 'conversation') filters.push(`对话 ${args.conversation_id || args.root_conversation_id || '未选择'}`);
+  if (args.cwd_filter) filters.push(`项目 ${args.cwd_filter}`);
+  if (args.search) filters.push(`搜索「${args.search}」`);
+  return filters.join(' · ') || (args.scope === 'workspace' ? '未选择项目' : '全部项目');
+}
+
+function isBulkAction(action: unknown): boolean {
+  return typeof action === 'string' && (action.startsWith('clear_') || action === 'archive_completed');
+}
+
+async function callMonitorTool(name: string, args: Record<string, unknown>): Promise<MonitorSnapshot> {
+  const allowLegacy = ('scope' in args || 'follow_host' in args) &&
+    !(name === 'codex_app_manage_sessions' && isBulkAction(args.action));
+  const legacyError = /unexpected keyword|extra_forbidden|validation error|scope|conversation_id|follow_host|-32602/i;
+  let res;
   try {
-    const res = await app.callServerTool({ name, arguments: args });
-    if (!res.isError) return res;
-    const msg = JSON.stringify(res.content || '');
-    if (/unexpected keyword|extra_forbidden|validation error|scope|conversation_id|follow_host|-32602/i.test(msg)) {
-      const legacyArgs = { ...args };
-      delete legacyArgs.scope;
-      delete legacyArgs.conversation_id;
-      delete legacyArgs.root_conversation_id;
-      delete legacyArgs.follow_host;
-      return await app.callServerTool({ name, arguments: legacyArgs });
-    }
-    return res;
+    res = await app.callServerTool({ name, arguments: args });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (/unexpected keyword|extra_forbidden|validation error|scope|conversation_id|follow_host|-32602/i.test(msg)) {
-      const legacyArgs = { ...args };
-      delete legacyArgs.scope;
-      delete legacyArgs.conversation_id;
-      delete legacyArgs.root_conversation_id;
-      delete legacyArgs.follow_host;
-      return await app.callServerTool({ name, arguments: legacyArgs });
-    }
-    throw err;
+    if (!allowLegacy || !legacyError.test(msg)) throw err;
   }
+  if (allowLegacy && (!res || (res.isError && !res.structuredContent && legacyError.test(JSON.stringify(res.content))))) {
+    const { scope, conversation_id, root_conversation_id, follow_host, ...legacyArgs } = args;
+    res = await app.callServerTool({ name, arguments: legacyArgs });
+  }
+  const data = res?.structuredContent as MonitorSnapshot | undefined;
+  const outcome = data?.cancel_result || data?.steer_result || data?.session_action;
+  const error = data?.error || outcome?.error;
+  if (res?.isError || !data || error || data.ok === false || outcome?.ok === false) {
+    const text = res?.content?.find((item) => item.type === 'text');
+    throw new Error(error || text?.text || '服务器未返回有效结果');
+  }
+  return data;
 }
 
 function capturePinnedScope(snap: MonitorSnapshot, allowUpdateOnHostChange = true): boolean {
@@ -759,174 +788,129 @@ function syncPolling(): void {
 }
 
 async function refreshSnapshot(jobId?: string, forceRender = false): Promise<void> {
-  if (inFlight) {
+  if (pollInFlight || actionInFlight) {
     if (forceRender) syncContextOnResume();
     return;
   }
-  inFlight = true;
+  const poll = Symbol();
+  pollInFlight = poll;
   let hostChanged = false;
   try {
-    const args: Record<string, unknown> = {
-      include_archived: sessionIncludeArchived,
-      limit: showSessionManager ? 60 : 30,
-    };
+    const args = sessionFilters(true);
     if (jobId) args.job_id = jobId;
-    const cwdFilt = activeCwdFilter();
-    if (cwdFilt) args.cwd_filter = cwdFilt;
-    if (sessionSearch.trim()) args.search = sessionSearch.trim();
-    appendScopeArgs(args);
-    const res = await callMonitorTool('codex_monitor_snapshot', args);
-    if (res.structuredContent) {
-      snapshot = res.structuredContent as MonitorSnapshot;
-      hostChanged = capturePinnedScope(snapshot);
-      pruneExpandedSet(expandedSteps, snapshot.selected_job_id);
-      pruneExpandedSet(expandedDiffs, snapshot.selected_job_id);
-      pruneExpandedSet(expandedSubagents, snapshot.selected_job_id);
-      if (!hostChanged) {
-        render(forceRender);
-        syncPolling();
-      }
+    const next = await callMonitorTool('codex_monitor_snapshot', args);
+    if (pollInFlight !== poll) return;
+    snapshot = next;
+    hostChanged = capturePinnedScope(snapshot);
+    pruneExpandedSet(expandedSteps, snapshot.selected_job_id);
+    pruneExpandedSet(expandedDiffs, snapshot.selected_job_id);
+    pruneExpandedSet(expandedSubagents, snapshot.selected_job_id);
+    if (!hostChanged) {
+      render(forceRender);
+      syncPolling();
     }
   } catch (err) {
+    if (pollInFlight !== poll) return;
     statusNotice = `刷新失败: ${err instanceof Error ? err.message : String(err)}`;
     render(true);
   } finally {
-    inFlight = false;
+    if (pollInFlight === poll) pollInFlight = null;
   }
   if (hostChanged) await refreshSnapshot(undefined, true);
 }
 
-async function manageSessionsAction(
-  action: string,
-  extra: Record<string, unknown> = {},
-  noticeText?: string,
-): Promise<void> {
-  if (inFlight) return;
-  inFlight = true;
-  if (noticeText) statusNotice = noticeText;
+async function runAction(pending: string, failure: string, action: () => Promise<string>): Promise<void> {
+  if (actionInFlight) {
+    statusNotice = '上一项操作正在执行，请稍后重试';
+    render(true);
+    return;
+  }
+  actionInFlight = true;
+  pollInFlight = null; // Invalidate any earlier poll, even if it returns after this action.
+  statusNotice = pending;
   render(true);
   try {
-    const args: Record<string, unknown> = {
-      action,
-      include_archived: sessionIncludeArchived,
-      limit: showSessionManager ? 60 : 30,
-      ...extra,
-    };
-    const cwdFilt = activeCwdFilter();
-    if (cwdFilt && !('cwd_filter' in args)) args.cwd_filter = cwdFilt;
-    if (sessionSearch.trim() && !('search' in args)) args.search = sessionSearch.trim();
-    appendScopeArgs(args, false);
-    const res = await callMonitorTool('codex_app_manage_sessions', args);
-    if (res.structuredContent) {
-      snapshot = res.structuredContent as MonitorSnapshot;
-      confirmActionKey = null;
-      if (action === 'rename') {
-        editingTitleJobId = null;
-        editingTitleDraft = '';
-      }
-      if (!noticeText) statusNotice = `会话操作完成 (${action})`;
-    }
+    statusNotice = await action();
   } catch (err) {
-    statusNotice = `操作失败: ${err instanceof Error ? err.message : String(err)}`;
+    statusNotice = `${failure}: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
-    inFlight = false;
+    actionInFlight = false;
     render(true);
     syncPolling();
   }
 }
 
-async function savePolicyDefaults(
+function manageSessionsAction(
+  action: string,
+  extra: Record<string, unknown> = {},
+  noticeText?: string,
+): Promise<void> {
+  return runAction('正在处理会话...', '操作失败', async () => {
+    const args: Record<string, unknown> = { ...sessionFilters(false), ...extra, action };
+    if (isBulkAction(action) && (!scopeInitialized || (sessionScopeCwd && !args.cwd_filter))) {
+      throw new Error('请先确认会话范围');
+    }
+    snapshot = await callMonitorTool('codex_app_manage_sessions', args);
+    confirmActionKey = null;
+    if (action === 'rename') {
+      editingTitleJobId = null;
+      editingTitleDraft = '';
+    }
+    if (isBulkAction(action)) {
+      const archive = action === 'archive_completed';
+      const count = archive ? snapshot.session_action?.archived : snapshot.session_action?.deleted;
+      const target = action === 'clear_archived' ? '归档记录' : '未归档记录';
+      return `${bulkScopeLabel(args)} · 已${archive ? '归档' : '删除'}${count == null ? '' : ` ${count} 条`}${target}`;
+    }
+    return noticeText || `会话操作完成 (${action})`;
+  });
+}
+
+function savePolicyDefaults(
   policyMode: 'auto' | 'fallback' | 'strict',
   providerName: string,
   model: string,
   effort: string,
 ): Promise<void> {
-  if (inFlight) return;
-  inFlight = true;
-  statusNotice = '正在保存控制策略...';
-  render(true);
-  try {
-    const res = await app.callServerTool({
-      name: 'codex_set_defaults',
-      arguments: {
-        policy_mode: policyMode,
-        provider_name: providerName || null,
-        model: model || null,
-        reasoning_effort: effort || null,
-      },
+  return runAction('正在保存控制策略...', '保存失败', async () => {
+    const defaults = await callMonitorTool('codex_set_defaults', {
+      policy_mode: policyMode,
+      provider_name: providerName || null,
+      model: model || null,
+      reasoning_effort: effort || null,
     });
-    if (res.structuredContent) {
-      snapshot = res.structuredContent as MonitorSnapshot;
-      statusNotice = `已生效：${policyMode}（模型=${model || '默认'}，强度=${effort || '默认'}）`;
-    }
-    const caps = app.getHostCapabilities();
-    if (caps?.updateModelContext) {
+    snapshot = { ...snapshot, ...defaults };
+    if (app.getHostCapabilities()?.updateModelContext) {
       const ctxText =
         policyMode === 'auto'
           ? 'Codex Worker policy reset to adaptive auto mode.'
           : `Codex Worker policy=${policyMode}: provider=${providerName || 'active'}, model=${model || 'active'}, reasoning_effort=${effort || 'active'}.`;
       await app.updateModelContext({ content: [{ type: 'text', text: ctxText }] });
     }
-  } catch (err) {
-    statusNotice = `保存失败: ${err instanceof Error ? err.message : String(err)}`;
-  } finally {
-    inFlight = false;
-    render(true);
-  }
+    return `已生效：${policyMode}（模型=${model || '默认'}，强度=${effort || '默认'}）`;
+  });
 }
 
-async function cancelCurrentJob(jobId: string): Promise<void> {
-  if (inFlight) return;
-  inFlight = true;
-  statusNotice = '正在中止 Codex 进程...';
-  render(true);
-  try {
-    const args: Record<string, unknown> = {
-      job_id: jobId,
-      include_archived: sessionIncludeArchived,
-    };
+function cancelCurrentJob(jobId: string): Promise<void> {
+  return runAction('正在中止 Codex 进程...', '中止失败', async () => {
+    const args = { job_id: jobId, include_archived: sessionIncludeArchived };
     appendScopeArgs(args, false);
-    const res = await callMonitorTool('codex_app_cancel', args);
-    if (res.structuredContent) {
-      snapshot = res.structuredContent as MonitorSnapshot;
-      statusNotice = `已中止任务 ${jobId}`;
-    }
-  } catch (err) {
-    statusNotice = `中止失败: ${err instanceof Error ? err.message : String(err)}`;
-  } finally {
-    inFlight = false;
-    render(true);
-    syncPolling();
-  }
+    snapshot = await callMonitorTool('codex_app_cancel', args);
+    const status = snapshot.cancel_result?.status || snapshot.selected_job?.status;
+    return status === 'cancelled' ? `已中止任务 ${jobId}` : `任务 ${jobId} 状态：${status || '未知'}`;
+  });
 }
 
-async function steerCurrentJob(jobId: string, prompt: string): Promise<void> {
-  if (inFlight) return;
-  inFlight = true;
-  statusNotice = '正在向 Codex 线程注入纠偏指令...';
-  render(true);
-  try {
-    const args: Record<string, unknown> = {
-      job_id: jobId,
-      prompt,
-      include_archived: sessionIncludeArchived,
-    };
+function steerCurrentJob(jobId: string, prompt: string): Promise<void> {
+  return runAction('正在向 Codex 线程注入纠偏指令...', '纠偏失败', async () => {
+    const args = { job_id: jobId, prompt, include_archived: sessionIncludeArchived };
     appendScopeArgs(args, false);
-    const res = await callMonitorTool('codex_app_steer', args);
-    if (res.structuredContent) {
-      snapshot = res.structuredContent as MonitorSnapshot;
-      steerDraft = '';
-      autoFollow = true;
-      const newId = snapshot.selected_job_id || '';
-      statusNotice = newId ? `已切换并续跑线程 -> job ${newId}` : '已发送 Codex 线程纠偏';
-    }
-  } catch (err) {
-    statusNotice = `纠偏失败: ${err instanceof Error ? err.message : String(err)}`;
-  } finally {
-    inFlight = false;
-    render(true);
-    syncPolling();
-  }
+    snapshot = await callMonitorTool('codex_app_steer', args);
+    steerDraft = '';
+    autoFollow = true;
+    const newId = snapshot.selected_job_id;
+    return newId ? `已切换并续跑线程 -> job ${newId}` : '已发送 Codex 线程纠偏';
+  });
 }
 
 async function openWorkspaceFile(absPath: string): Promise<void> {
@@ -1071,8 +1055,9 @@ function renderSessionManager(jobs: JobSummary[]): string {
     .map(([v, lbl]) => `<option value="${v}" ${policy.retention_mode === v ? 'selected' : ''}>${lbl}</option>`)
     .join('');
 
-  const clearDoneConfirm = confirmActionKey === 'bulk:clear_completed';
-  const clearArchConfirm = confirmActionKey === 'bulk:clear_archived';
+  const filters = sessionFilters(false);
+  const clearDoneConfirm = confirmActionKey === `clear_completed:${JSON.stringify(filters)}`;
+  const clearArchConfirm = confirmActionKey === `clear_archived:${JSON.stringify(filters)}`;
   const sizeKb = Math.round((stats.total_bytes || 0) / 1024);
 
   return `
@@ -1100,10 +1085,11 @@ function renderSessionManager(jobs: JobSummary[]): string {
             <span class="effort-pills-label">天</span>
             <button type="button" id="btn-ret-save" class="btn btn-primary">应用策略</button>
           </div>
+          <div class="muted">范围：${esc(bulkScopeLabel(filters))} · 所有匹配记录（置顶与运行中除外）</div>
           <div class="controls">
             <button type="button" id="btn-bulk-archive" class="btn">归档已完成</button>
             <button type="button" id="btn-bulk-clear-arch" class="btn ${clearArchConfirm ? 'btn-danger' : ''}">${clearArchConfirm ? '确认清空归档?' : '清空归档'}</button>
-            <button type="button" id="btn-bulk-clear-done" class="btn ${clearDoneConfirm ? 'btn-danger' : ''}">${clearDoneConfirm ? '确认清理已完成?' : '清理已完成'}</button>
+            <button type="button" id="btn-bulk-clear-done" class="btn ${clearDoneConfirm ? 'btn-danger' : ''}">${clearDoneConfirm ? '确认清理未归档记录?' : '清理已完成'}</button>
           </div>
         </div>
       </details>
@@ -1558,7 +1544,7 @@ function render(force = false): void {
           ? `<div class="card">
               <div class="card-title">
                 <span class="card-title-main">发给 Codex 的任务指令（Prompt）</span>
-                <span class="cwd-pill">${esc(job.directive_note ? '已附带去废话系统约束' : '')}</span>
+                <span class="cwd-pill">${esc(job.directive_note ? '附加执行指令 (stdin)' : '')}</span>
               </div>
               <div class="md-box">${renderMarkdown(job.task_preview, job.cwd)}</div>
               ${
@@ -1576,7 +1562,7 @@ function render(force = false): void {
               }
               ${
                 job.directive_note
-                  ? `<details class="step" style="margin-top:6px;"><summary><span class="step-head"><span class="step-kind">系统约束</span><span class="step-title">查看附加的去防御性执行规则</span></span></summary><pre class="step-body">${esc(job.directive_note)}</pre></details>`
+                  ? `<details class="step" style="margin-top:6px;"><summary><span class="step-head"><span class="step-kind">附加执行指令 (stdin)</span><span class="step-title">查看随提示词发送的指令</span></span></summary><pre class="step-body">${esc(job.directive_note)}</pre></details>`
                   : ''
               }
             </div>`
@@ -1856,24 +1842,19 @@ function bindSessionHandlers(
   });
 
   document.getElementById('btn-bulk-archive')?.addEventListener('click', () => {
-    void manageSessionsAction('archive_completed', {}, '已归档已完成且未置顶的历史记录');
+    void manageSessionsAction('archive_completed');
   });
-  document.getElementById('btn-bulk-clear-arch')?.addEventListener('click', () => {
-    if (confirmActionKey !== 'bulk:clear_archived') {
-      confirmActionKey = 'bulk:clear_archived';
-      render(true);
-      return;
-    }
-    void manageSessionsAction('clear_archived', {}, '已清空归档记录（置顶与运行中除外）');
-  });
-  document.getElementById('btn-bulk-clear-done')?.addEventListener('click', () => {
-    if (confirmActionKey !== 'bulk:clear_completed') {
-      confirmActionKey = 'bulk:clear_completed';
-      render(true);
-      return;
-    }
-    void manageSessionsAction('clear_completed', {}, '已清理已完成记录（置顶与运行中除外）');
-  });
+  for (const [id, action] of [['btn-bulk-clear-arch', 'clear_archived'], ['btn-bulk-clear-done', 'clear_completed']]) {
+    document.getElementById(id)?.addEventListener('click', () => {
+      const key = `${action}:${JSON.stringify(sessionFilters(false))}`;
+      if (confirmActionKey !== key) {
+        confirmActionKey = key;
+        render(true);
+        return;
+      }
+      void manageSessionsAction(action);
+    });
+  }
 
   document.querySelectorAll<HTMLButtonElement>('.btn-pin').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2020,10 +2001,10 @@ function applyThemeContext(ctx: { theme?: unknown; styles?: { variables?: unknow
 
 function syncContextOnResume(): void {
   if (!hostConnected || contextSyncTimer !== null) return;
-  const delay = Math.max(inFlight ? 400 : 0, 400 - (Date.now() - lastContextSyncAt));
+  const delay = Math.max(pollInFlight || actionInFlight ? 400 : 0, 400 - (Date.now() - lastContextSyncAt));
   contextSyncTimer = window.setTimeout(() => {
     contextSyncTimer = null;
-    if (inFlight) {
+    if (pollInFlight || actionInFlight) {
       syncContextOnResume();
       return;
     }
@@ -2072,7 +2053,7 @@ app.onteardown = async () => {
   }
   document.removeEventListener('visibilitychange', syncVisibleContext);
   window.removeEventListener('focus', syncContextOnResume);
-  inFlight = false;
+  pollInFlight = null;
   expandedSteps.clear();
   expandedDiffs.clear();
   expandedSubagents.clear();

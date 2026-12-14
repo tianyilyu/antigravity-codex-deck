@@ -61,16 +61,25 @@ MONITOR_PANE_META = {
 }
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 
-ANTI_HEDGING_DIRECTIVE = (
+_BASE_DIRECTIVE = (
     "[EXECUTION DIRECTIVE]\n"
-    "Act strictly as a deterministic software engineer.\n"
-    "1. Style ban: NEVER use contrastive filler ('not X, but Y' / '不是……而是……'), "
-    "hedging, apologies, disclaimers, or conversational praise.\n"
-    "2. Code discipline: Write minimal, idiomatic code proportional to actual requirements. "
-    "Do not add speculative try/catch wrappers or unnecessary abstractions.\n"
-    "3. Output format: Return ONLY (a) modified file paths, (b) concise factual summary "
-    "of changes, and (c) exact verification command exit status & key output."
+    "Be concise and factual. Avoid contrastive filler ('not X, but Y' / '不是……而是……'), apologies, and praise.\n"
+    "Distinguish reproduced, inferred, and unverified findings.\n"
+    "Write minimal, idiomatic code. Avoid speculative wrappers and preserve necessary error handling "
+    "at real failure boundaries. Follow the caller's requested output format."
 )
+ANTI_HEDGING_DIRECTIVE = _BASE_DIRECTIVE + (
+    "\nUnless the caller specifies another output format, return only (a) modified file paths, "
+    "(b) a concise factual summary of changes, and (c) exact verification command exit status and key output."
+)
+
+
+def _build_prompt_with_directive(
+    prompt: str, *, mode: Literal["edit", "readonly", "review"]
+) -> tuple[str, str]:
+    directive = ANTI_HEDGING_DIRECTIVE if mode == "edit" else _BASE_DIRECTIVE
+    return f"{directive}\n\n{prompt.strip()}", directive
+
 
 mcp = MCPServer("codex-worker")
 
@@ -605,11 +614,10 @@ async def codex_monitor(
         conversation_id=conversation_id,
         root_conversation_id=root_conversation_id,
     )
-    resolved_cwd = cwd_filter.strip() if cwd_filter and cwd_filter.strip() else (host_cwd if scope != "all" else None)
     snap = _with_app_metadata(
         get_monitor_snapshot(
             job_id=job_id,
-            cwd_filter=resolved_cwd,
+            cwd_filter=cwd_filter,
             conversation_id=conv_id,
             root_conversation_id=root_conv_id,
             scope=scope,
@@ -645,12 +653,11 @@ async def codex_monitor_snapshot(
         conversation_id=(host_conv_id or conversation_id) if follow_host else conversation_id,
         root_conversation_id=(host_root_conv_id or root_conversation_id) if follow_host else root_conversation_id,
     )
-    resolved_cwd = cwd_filter.strip() if cwd_filter and cwd_filter.strip() else (host_cwd if scope != "all" else None)
     snap = _with_app_metadata(
         get_monitor_snapshot(
             job_id=job_id,
             include_archived=include_archived,
-            cwd_filter=resolved_cwd,
+            cwd_filter=cwd_filter,
             search=search,
             limit=limit,
             conversation_id=conv_id,
@@ -677,7 +684,7 @@ async def codex_app_cancel(
     scope: Literal["conversation", "workspace", "all"] | None = None,
 ) -> CallToolResult:
     """App-only tool allowing the Codex Monitor Stop button to cancel a running job."""
-    await cancel_job(job_id)
+    cancel_result = await cancel_job(job_id)
     snap_kwargs: dict[str, Any] = {"job_id": job_id}
     if include_archived:
         snap_kwargs["include_archived"] = True
@@ -690,9 +697,12 @@ async def codex_app_cancel(
     if scope is not None:
         snap_kwargs["scope"] = scope
     snap = _with_app_metadata(get_monitor_snapshot(**snap_kwargs))
+    snap["cancel_result"] = cancel_result
+    message = cancel_result.get("error") or cancel_result.get("status") or "Cancellation failed"
     return CallToolResult(
-        content=[TextContent(type="text", text="cancelled")],
+        content=[TextContent(type="text", text=message)],
         structuredContent=snap,
+        isError=not cancel_result.get("ok"),
     )
 
 
@@ -707,8 +717,20 @@ async def codex_app_steer(
     scope: Literal["conversation", "workspace", "all"] | None = None,
 ) -> CallToolResult:
     """App-only tool to cancel a worker and continue its Codex thread."""
-    new_job = await _steer_job_impl(job_id, prompt)
-    snap_kwargs: dict[str, Any] = {"job_id": new_job["job_id"]}
+    try:
+        steer_result = await _steer_job_impl(job_id, prompt)
+    except ValueError as exc:
+        steer_result = {"ok": False, "error": str(exc)}
+    # Older launchers returned a job handle without an explicit success flag.
+    steer_result.setdefault("ok", bool(steer_result.get("job_id") and not steer_result.get("error")))
+    if not steer_result.get("ok") or not steer_result.get("job_id"):
+        error = steer_result.get("error") or "Steering failed to start a new job"
+        return CallToolResult(
+            content=[TextContent(type="text", text=error)],
+            structuredContent={"error": error, "steer_result": steer_result},
+            isError=True,
+        )
+    snap_kwargs: dict[str, Any] = {"job_id": steer_result["job_id"]}
     if include_archived:
         snap_kwargs["include_archived"] = True
     if cwd_filter is not None:
@@ -743,6 +765,13 @@ async def codex_app_manage_sessions(
     scope: Literal["conversation", "workspace", "all"] | None = None,
 ) -> CallToolResult:
     """App-only session lifecycle controls and retention settings."""
+    filters = {
+        "cwd_filter": cwd_filter,
+        "scope": scope,
+        "conversation_id": _clean_conv_id(conversation_id),
+        "root_conversation_id": _clean_conv_id(root_conversation_id),
+        "search": search,
+    }
     action_result = runner.manage_sessions(
         action,
         job_id=job_id,
@@ -750,7 +779,7 @@ async def codex_app_manage_sessions(
         retention_mode=retention_mode,
         retention_keep=retention_keep,
         retention_days=retention_days,
-        cwd_filter=cwd_filter,
+        **filters,
     )
     selected_job_id = job_id
     if selected_job_id and runner._load_job_record(selected_job_id) is None:
@@ -758,12 +787,8 @@ async def codex_app_manage_sessions(
     snap = get_monitor_snapshot(
         job_id=selected_job_id,
         include_archived=include_archived,
-        cwd_filter=cwd_filter,
-        search=search,
         limit=limit,
-        conversation_id=_clean_conv_id(conversation_id),
-        root_conversation_id=_clean_conv_id(root_conversation_id),
-        scope=scope,
+        **filters,
     )
     snap["session_action"] = action_result
     snap = _with_app_metadata(snap)
@@ -859,7 +884,9 @@ async def codex_run(
     work_dir = _validate_cwd(cwd)
     validated_images = _validate_images(images, work_dir)
     tmp_dir, env = _prepare_provider_env(provider_name)
-    full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[TASK]\n{prompt.strip()}"
+    full_prompt, directive_note = _build_prompt_with_directive(
+        f"[TASK]\n{prompt.strip()}", mode="edit" if sandbox == "workspace-write" else "readonly"
+    )
     args = _build_exec_args(work_dir, sandbox, reasoning_effort, model, worktree, images=validated_images)
     result = await execute_codex_job(
         tool="codex_run",
@@ -873,7 +900,7 @@ async def codex_run(
         provider_name=provider_name,
         task_preview=prompt.strip(),
         title=title,
-        directive_note=ANTI_HEDGING_DIRECTIVE,
+        directive_note=directive_note,
         conversation_id=conv_id,
         parent_conversation_id=parent_conv_id,
         root_conversation_id=root_conv_id,
@@ -924,7 +951,9 @@ async def codex_start(
     work_dir = _validate_cwd(cwd)
     validated_images = _validate_images(images, work_dir)
     tmp_dir, env = _prepare_provider_env(provider_name)
-    full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[TASK]\n{prompt.strip()}"
+    full_prompt, directive_note = _build_prompt_with_directive(
+        f"[TASK]\n{prompt.strip()}", mode="edit" if sandbox == "workspace-write" else "readonly"
+    )
     args = _build_exec_args(work_dir, sandbox, reasoning_effort, model, worktree, images=validated_images)
     handle = start_codex_background_job(
         tool="codex_start",
@@ -938,7 +967,7 @@ async def codex_start(
         provider_name=provider_name,
         task_preview=prompt.strip(),
         title=title,
-        directive_note=ANTI_HEDGING_DIRECTIVE,
+        directive_note=directive_note,
         batch_id=batch_id,
         role=role,
         parent_job_id=parent_job_id,
@@ -1032,8 +1061,10 @@ async def codex_reply(
         parent_conversation_id=parent_conversation_id,
         root_conversation_id=root_conversation_id,
     )
+    inherited = lookup_thread_conversation(thread_id)
+    if inherited.get("sandbox") == "read-only":
+        sandbox = "read-only"
     if conv_id is None and root_conv_id is None:
-        inherited = lookup_thread_conversation(thread_id)
         conv_id = inherited["conversation_id"]
         parent_conv_id = parent_conv_id or inherited["parent_conversation_id"]
         root_conv_id = inherited["root_conversation_id"]
@@ -1043,7 +1074,7 @@ async def codex_reply(
     work_dir = _validate_cwd(cwd)
     validated_images = _validate_images(images, work_dir)
     tmp_dir, env = _prepare_provider_env(provider_name)
-    args, full_prompt = _build_resume_command(
+    args, (full_prompt, directive_note) = _build_resume_command(
         thread_id, prompt, sandbox, reasoning_effort, model, images=validated_images
     )
     result = await execute_codex_job(
@@ -1058,7 +1089,7 @@ async def codex_reply(
         provider_name=provider_name,
         task_preview=prompt.strip(),
         title=title or f"Follow-up: {prompt.strip()[:40]}",
-        directive_note=ANTI_HEDGING_DIRECTIVE,
+        directive_note=directive_note,
         conversation_id=conv_id,
         parent_conversation_id=parent_conv_id,
         root_conversation_id=root_conv_id,
@@ -1078,7 +1109,7 @@ def _build_resume_command(
     reasoning_effort: str | None,
     model: str | None,
     images: list[str] | None = None,
-) -> tuple[list[str], str]:
+) -> tuple[list[str], tuple[str, str]]:
     args = [
         "exec",
         "resume",
@@ -1089,8 +1120,9 @@ def _build_resume_command(
         thread_id,
         "-",
     ]
-    full_prompt = f"{ANTI_HEDGING_DIRECTIVE}\n\n[FOLLOW-UP]\n{prompt.strip()}"
-    return args, full_prompt
+    return args, _build_prompt_with_directive(
+        f"[FOLLOW-UP]\n{prompt.strip()}", mode="edit" if sandbox == "workspace-write" else "readonly"
+    )
 
 
 @mcp.tool()
@@ -1120,8 +1152,10 @@ async def codex_reply_start(
         parent_conversation_id=parent_conversation_id,
         root_conversation_id=root_conversation_id,
     )
+    inherited = lookup_thread_conversation(thread_id)
+    if inherited.get("sandbox") == "read-only":
+        sandbox = "read-only"
     if conv_id is None and root_conv_id is None:
-        inherited = lookup_thread_conversation(thread_id)
         conv_id = inherited["conversation_id"]
         parent_conv_id = parent_conv_id or inherited["parent_conversation_id"]
         root_conv_id = inherited["root_conversation_id"]
@@ -1131,7 +1165,7 @@ async def codex_reply_start(
     work_dir = _validate_cwd(cwd)
     validated_images = _validate_images(images, work_dir)
     tmp_dir, env = _prepare_provider_env(provider_name)
-    args, full_prompt = _build_resume_command(
+    args, (full_prompt, directive_note) = _build_resume_command(
         thread_id, prompt, sandbox, reasoning_effort, model, images=validated_images
     )
     handle = start_codex_background_job(
@@ -1146,7 +1180,7 @@ async def codex_reply_start(
         provider_name=provider_name,
         task_preview=prompt.strip(),
         title=title or f"Follow-up: {prompt.strip()[:40]}",
-        directive_note=ANTI_HEDGING_DIRECTIVE,
+        directive_note=directive_note,
         batch_id=batch_id,
         role=role,
         parent_job_id=parent_job_id,
@@ -1172,12 +1206,13 @@ async def _steer_job_impl(
     prior = runner.get_job_status(job_id, tail_events=1)
     if not prior.get("status"):
         raise ValueError(prior.get("error") or f"Unknown job_id: {job_id}")
-    if prior["status"] == "running":
-        await runner.cancel_job(job_id)
-    prior = runner.get_job_status(job_id, tail_events=1)
-    thread_id = prior.get("thread_id")
+    thread_id = _clean_conv_id(prior.get("thread_id"))
     if not thread_id:
         raise ValueError("Job has no thread_id yet")
+    if prior["status"] == "running":
+        cancelled = await runner.cancel_job(job_id)
+        if isinstance(cancelled, dict) and not cancelled.get("ok"):
+            return cancelled
     extra_conv: dict[str, Any] = {}
     for key in ("conversation_id", "parent_conversation_id", "root_conversation_id"):
         if prior.get(key) is not None:
@@ -1187,7 +1222,7 @@ async def _steer_job_impl(
         prompt=prompt,
         cwd=prior.get("cwd") or str(Path.cwd()),
         title=title,
-        sandbox=prior.get("sandbox") or "workspace-write",
+        sandbox="read-only" if prior.get("tool") == "codex_review" else prior.get("sandbox") or "workspace-write",
         reasoning_effort=(reasoning_effort if reasoning_effort is not None else prior.get("reasoning_effort")),
         model=model if model is not None else prior.get("model"),
         provider_name=provider_name if provider_name is not None else prior.get("provider_name"),
@@ -1252,6 +1287,7 @@ async def codex_review(
         *_common_codex_overrides("read-only", reasoning_effort, model),
     ]
     stdin_text: str | None = None
+    directive_note = ""
     if base_branch:
         args.extend(["--base", base_branch])
     elif commit:
@@ -1259,13 +1295,14 @@ async def codex_review(
     elif uncommitted and not (prompt and prompt.strip()):
         args.append("--uncommitted")
     elif prompt and prompt.strip():
-        stdin_text = f"{ANTI_HEDGING_DIRECTIVE}\n\n[REVIEW FOCUS]\n{prompt.strip()}"
+        stdin_text, directive_note = _build_prompt_with_directive(f"[REVIEW FOCUS]\n{prompt.strip()}", mode="review")
         args.append("-")
     else:
         args.append("--uncommitted")
 
     result = await execute_codex_job(
         tool="codex_review",
+        sandbox="read-only",
         args=args,
         cwd=work_dir,
         stdin_text=stdin_text,
@@ -1276,7 +1313,7 @@ async def codex_review(
         provider_name=provider_name,
         task_preview=(prompt or "code review").strip(),
         title=title or "Code Review",
-        directive_note=ANTI_HEDGING_DIRECTIVE if stdin_text else "",
+        directive_note=directive_note,
         conversation_id=conv_id,
         parent_conversation_id=parent_conv_id,
         root_conversation_id=root_conv_id,
