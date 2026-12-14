@@ -3,190 +3,49 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import { Marked, Renderer, type Tokens } from 'marked';
 import { z } from 'zod/v4';
-
-interface CommandMeta {
-  command?: string;
-  output?: string;
-  exit_code?: number | null;
-}
-
-interface FileHunk {
-  start_line: number;
-  count: number;
-  header?: string;
-}
-
-interface ChangedFile {
-  status: string;
-  path: string;
-  abs_path: string;
-  added?: number;
-  removed?: number;
-  hunks?: FileHunk[];
-  patch?: string;
-}
-
-interface FullEvent {
-  step: number;
-  ts: number;
-  kind: string;
-  detail: string;
-  meta?: CommandMeta;
-}
-
-interface SubAgentStep {
-  ts?: number;
-  kind?: string;
-  detail?: string;
-  meta?: CommandMeta;
-}
-
-interface SubAgentInfo {
-  thread_id: string;
-  task_name?: string | null;
-  kind?: string | null;
-  status?: string;
-  model?: string | null;
-  reasoning_effort?: string | null;
-  step_count?: number;
-  summary?: string;
-  recent_steps?: SubAgentStep[];
-}
-
-interface JobSummary {
-  job_id: string;
-  title?: string;
-  status: string;
-  tool?: string;
-  model?: string | null;
-  reasoning_effort?: string | null;
-  provider_name?: string | null;
-  elapsed_sec?: number;
-  event_count?: number;
-  changed_files_count?: number;
-  batch_id?: string | null;
-  role?: string | null;
-  parent_job_id?: string | null;
-  conversation_id?: string | null;
-  parent_conversation_id?: string | null;
-  root_conversation_id?: string | null;
-  worktree?: boolean;
-  workspace_root?: string | null;
-  images_count?: number;
-  orphaned?: boolean;
-  latest_step?: string;
-  total_added?: number | null;
-  total_removed?: number | null;
-  pinned?: boolean;
-  archived?: boolean;
-  cwd?: string;
-  started_at?: number;
-}
-
-interface JobDetail extends JobSummary {
-  cwd?: string;
-  thread_id?: string | null;
-  task_preview?: string;
-  directive_note?: string;
-  images?: string[];
-  full_events?: FullEvent[];
-  changed_files?: ChangedFile[];
-  subagents?: SubAgentInfo[];
-  diff_preview?: string;
-  summary?: string;
-  errors?: string[];
-  usage?: {
-    input_tokens?: number;
-    cached_input_tokens?: number;
-    output_tokens?: number;
-    reasoning_output_tokens?: number;
-  } | null;
-}
-
-interface DefaultsConfig {
-  policy_mode: 'auto' | 'fallback' | 'strict';
-  model: string | null;
-  reasoning_effort: string | null;
-  provider_name: string | null;
-}
-
-interface CapabilitiesInfo {
-  active?: {
-    model?: string | null;
-    provider_name?: string | null;
-    model_reasoning_effort?: string | null;
-  };
-  catalog_models?: Array<{ slug?: string | null; supported_reasoning_levels?: string[] }>;
-  cc_switch_providers?: Array<{ name: string; model?: string | null; is_current?: boolean }>;
-  available_efforts?: string[];
-}
-
-interface SessionPolicy {
-  retention_mode: 'keep_all' | 'auto_archive' | 'auto_prune';
-  retention_keep: number;
-  retention_days: number;
-}
-
-interface SessionStats {
-  total_count: number;
-  active_count: number;
-  archived_count: number;
-  pinned_count: number;
-  running_count: number;
-  total_bytes: number;
-}
-
-interface ConversationSummary {
-  conversation_key: string;
-  conversation_id: string | null;
-  root_conversation_id: string | null;
-  label: string;
-  workspace: string | null;
-  job_count: number;
-  live_running_count: number;
-  latest_started_at: number;
-}
-
-interface ActionResult {
-  ok?: boolean;
-  error?: string;
-  status?: string;
-}
-
-interface MonitorSnapshot extends ActionResult {
-  cancel_result?: ActionResult;
-  steer_result?: ActionResult;
-  session_action?: ActionResult & { archived?: number; deleted?: number };
-  jobs?: JobSummary[];
-  conversations?: ConversationSummary[];
-  selected_job_id?: string | null;
-  selected_job?: JobDetail | null;
-  defaults?: DefaultsConfig;
-  capabilities?: CapabilitiesInfo;
-  session_policy?: SessionPolicy;
-  session_stats?: SessionStats;
-  scope?: ScopeMode;
-  scope_conversation_id?: string | null;
-  scope_root_conversation_id?: string | null;
-  scope_workspace_cwd?: string | null;
-  host_conversation_id?: string | null;
-  host_root_conversation_id?: string | null;
-  host_workspace_cwd?: string | null;
-  workspaces?: string[];
-}
-
-type FilterMode = 'key' | 'all' | 'reasoning' | 'errors';
-type ScopeMode = 'conversation' | 'workspace' | 'all';
+import {
+  computeLifetimeStepCount,
+  contentDigest,
+  createPollArbiter,
+  formatJobStatus,
+  isInterrupted,
+  isLiveRunning,
+  mergeDefaultsMetadata,
+  resolveSupportedEfforts,
+  shouldPoll,
+  type FilterMode,
+  type FullEvent,
+  type JobDetail,
+  type JobSummary,
+  type MonitorSnapshot,
+  type ScopeMode,
+  type SubAgentStep,
+} from './monitor-state.js';
+import {
+  buildMilestoneSummary,
+  cleanShellCmd,
+  clipChars,
+  esc,
+  fmtTime,
+  formatAgeSeconds,
+  formatStepProgress,
+  humanizeStep,
+  pathToFileUri,
+  renderColoredDiff,
+  renderCommandCard,
+  renderMarkdown,
+} from './monitor-format.js';
 
 const root = document.getElementById('app')!;
 const app = new App({ name: 'Codex Monitor', version: '1.1.0' });
+const pollArbiter = createPollArbiter();
 
 let snapshot: MonitorSnapshot = { jobs: [], selected_job_id: null, selected_job: null };
 let pollTimer: number | null = null;
-let pollInFlight: symbol | null = null;
+let pollInFlight: number | null = null;
 let actionInFlight = false;
+let lastRefreshAtSec: number | null = null;
 let steerDraft = '';
 let statusNotice = '';
 let filterMode: FilterMode = 'all';
@@ -221,273 +80,6 @@ const expandedDiffs = new Set<string>();
 const expandedSubagents = new Set<string>();
 const MAX_EXPANDED_ITEMS = 150;
 
-function esc(value: unknown): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function isLiveRunning(j: JobSummary): boolean {
-  return j.status === 'running' && !j.orphaned;
-}
-
-function isInterrupted(j: JobSummary): boolean {
-  return j.status === 'running' && Boolean(j.orphaned);
-}
-
-function formatJobStatus(j: JobSummary): { label: string; cssClass: string; tooltip: string } {
-  if (isInterrupted(j)) {
-    return {
-      label: '已断开',
-      cssClass: 'badge-interrupted',
-      tooltip: '原 MCP 服务已重启或连接断开，后台进程已停止（非实时运行），可删除/归档或基于 thread_id 续跑',
-    };
-  }
-  return { label: j.status, cssClass: `badge-${j.status}`, tooltip: `任务状态：${j.status}` };
-}
-
-function fmtTime(ts: number): string {
-  try {
-    return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour12: false });
-  } catch {
-    return '';
-  }
-}
-
-function stripFileLineAnchor(rawPath: string): { absPath: string; lineSuffix: string } {
-  const clean = rawPath.trim();
-  const hashMatch = clean.match(/^(.+?)(#(L?\d+(?:-L?\d+)?))$/i);
-  if (hashMatch) {
-    return { absPath: hashMatch[1], lineSuffix: hashMatch[2] };
-  }
-  const colonMatch = clean.match(/^(\/.+?)(:\d+(?::\d+)?)$/);
-  if (colonMatch) {
-    return { absPath: colonMatch[1], lineSuffix: colonMatch[2] };
-  }
-  return { absPath: clean, lineSuffix: '' };
-}
-
-function pathToFileUri(absPath: string): string {
-  const { absPath: cleanPath } = stripFileLineAnchor(absPath);
-  const encoded = cleanPath
-    .split('/')
-    .map((seg) => encodeURIComponent(seg))
-    .join('/');
-  return `file://${encoded.startsWith('/') ? encoded : `/${encoded}`}`;
-}
-
-function clipChars(text: string, maxChars: number): string {
-  const cps = Array.from(text);
-  if (cps.length <= maxChars) return text;
-  return `${cps.slice(0, Math.max(1, maxChars - 3)).join('')}...`;
-}
-
-function normalizeUnclosedFences(raw: string): string {
-  let openFence: '```' | '~~~' | null = null;
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trimStart();
-    if (trimmed.startsWith('```')) {
-      openFence = openFence === '```' ? null : openFence === null ? '```' : openFence;
-    } else if (trimmed.startsWith('~~~')) {
-      openFence = openFence === '~~~' ? null : openFence === null ? '~~~' : openFence;
-    }
-  }
-  return openFence ? `${raw}\n${openFence}` : raw;
-}
-
-function parseLocalFileHref(
-  rawHref: string | null | undefined,
-  baseCwd?: string,
-): { absPath: string; lineSuffix: string; displayHref: string } | null {
-  const href = (rawHref || '').trim();
-  if (!href) return null;
-  if (href.startsWith('file://')) {
-    try {
-      const url = new URL(href);
-      const decodedPath = decodeURIComponent(url.pathname);
-      const anchor = url.hash ? url.hash : '';
-      return { absPath: decodedPath, lineSuffix: anchor, displayHref: `${decodedPath}${anchor}` };
-    } catch {
-      return null;
-    }
-  }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) || href.startsWith('#')) {
-    return null;
-  }
-  const { absPath, lineSuffix } = stripFileLineAnchor(href);
-  if (absPath.startsWith('/')) {
-    return { absPath, lineSuffix, displayHref: href };
-  }
-  if (baseCwd && (absPath.startsWith('./') || /^[\w.-]+\/[\w./-]+$/.test(absPath) || /\.[a-zA-Z0-9]{1,8}$/.test(absPath))) {
-    const cleanRel = absPath.replace(/^\.\//, '');
-    const resolved = `${baseCwd.replace(/\/+$/, '')}/${cleanRel}`;
-    return { absPath: resolved, lineSuffix, displayHref: resolved + lineSuffix };
-  }
-  return null;
-}
-
-function renderMarkdown(raw: string, baseCwd?: string): string {
-  const text = (raw || '').trim();
-  if (!text) return '';
-  const normalized = normalizeUnclosedFences(text);
-  const renderer = new Renderer();
-
-  renderer.html = ({ text: htmlText }: Tokens.HTML | Tokens.Tag) => esc(htmlText);
-  renderer.table = function (this: Renderer, token: Tokens.Table): string {
-    return `<div class="md-table-wrap">${Renderer.prototype.table.call(this, token)}</div>`;
-  };
-  renderer.image = ({ href, text: alt }: Tokens.Image) =>
-    `<span class="md-img-alt">[image: ${esc(alt || href)}]</span>`;
-  renderer.link = function (this: Renderer, { href, title, tokens }: Tokens.Link): string {
-    const labelHtml = this.parser.parseInline(tokens);
-    const local = parseLocalFileHref(href, baseCwd);
-    if (local) {
-      const lineBadge = local.lineSuffix ? `<span class="md-file-line">${esc(local.lineSuffix)}</span>` : '';
-      return `<button type="button" class="md-file-pill btn-open-file" data-abs="${esc(local.absPath)}" title="${esc(local.displayHref)}"><span aria-hidden="true">📄</span><span class="md-file-label">${labelHtml}</span>${lineBadge}</button>`;
-    }
-    const cleanHref = (href || '').trim();
-    if (/^(?:https?:|mailto:)/i.test(cleanHref)) {
-      const safeTitle = title ? ` title="${esc(title)}"` : ` title="${esc(cleanHref)}"`;
-      return `<a class="md-ext-link" href="${esc(cleanHref)}" data-ext-href="${esc(cleanHref)}"${safeTitle} target="_blank" rel="noopener noreferrer">${labelHtml}</a>`;
-    }
-    return `<span>${labelHtml}</span>`;
-  };
-
-  try {
-    const md = new Marked({
-      gfm: true,
-      breaks: false,
-      renderer,
-    });
-    return String(md.parse(normalized));
-  } catch {
-    return `<pre>${esc(normalized)}</pre>`;
-  }
-}
-
-function renderColoredDiff(patch: string): string {
-  if (!patch) return '<div class="muted" style="padding:6px 8px;">暂无行级 diff 详情</div>';
-  return patch
-    .split('\n')
-    .map((line) => {
-      let cls = 'diff-line';
-      if (line.startsWith('+') && !line.startsWith('+++')) cls += ' diff-add';
-      else if (line.startsWith('-') && !line.startsWith('---')) cls += ' diff-del';
-      else if (line.startsWith('@@')) cls += ' diff-hunk';
-      return `<div class="${cls}">${esc(line)}</div>`;
-    })
-    .join('');
-}
-
-function unwrapShellWrapper(rawCmd: string): string {
-  let cmd = rawCmd.trim();
-  for (let i = 0; i < 2; i++) {
-    const m = cmd.match(/^\/bin\/(?:z|ba)?sh\s+-lc\s+([\s\S]+)$/);
-    if (!m) break;
-    let inner = m[1].trim();
-    if (inner.length >= 2 && ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'")))) {
-      const quote = inner[0];
-      inner = inner.slice(1, -1);
-      if (quote === '"') {
-        inner = inner.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-      } else {
-        inner = inner.replace(/'\\''/g, "'");
-      }
-    }
-    cmd = inner.trim();
-  }
-  return cmd;
-}
-
-interface ParsedShellCommand {
-  command: string;
-  output: string;
-  exitCode: number | null;
-}
-
-function parseShellCommand(raw: string, meta?: CommandMeta): ParsedShellCommand {
-  if (meta && typeof meta.command === 'string' && meta.command.trim()) {
-    return {
-      command: unwrapShellWrapper(meta.command),
-      output: (meta.output || '').trim(),
-      exitCode: typeof meta.exit_code === 'number' ? meta.exit_code : null,
-    };
-  }
-  const text = (raw || '').trim();
-  const lines = text.split('\n');
-  let first = (lines[0] || '').replace(/^\$\s*/, '').trim();
-  let exitCode: number | null = null;
-  const exitMatch = first.match(/^(.*?)\s+\(exit=(-?\d+)\)$/);
-  if (exitMatch) {
-    first = exitMatch[1].trim();
-    const parsed = Number.parseInt(exitMatch[2], 10);
-    if (!Number.isNaN(parsed)) exitCode = parsed;
-  }
-  const output = lines.slice(1).join('\n').trim();
-  return {
-    command: unwrapShellWrapper(first),
-    output,
-    exitCode,
-  };
-}
-
-function cleanShellCmd(raw: string, meta?: CommandMeta): string {
-  const parsed = parseShellCommand(raw, meta);
-  const singleLine = parsed.command.replace(/\s+/g, ' ').trim();
-  const suffix = parsed.exitCode !== null ? ` (exit=${parsed.exitCode})` : '';
-  return `${singleLine}${suffix}`;
-}
-
-function renderCommandCard(raw: string, meta?: CommandMeta): string {
-  const parsed = parseShellCommand(raw, meta);
-  const exitHtml =
-    parsed.exitCode !== null
-      ? `<span class="cmd-exit ${parsed.exitCode === 0 ? 'cmd-exit-ok' : 'cmd-exit-err'}">exit ${parsed.exitCode}</span>`
-      : '';
-  const outputHtml = parsed.output ? `<pre class="cmd-output">${esc(parsed.output)}</pre>` : '';
-  return `
-    <div class="cmd-card">
-      <div class="cmd-head">
-        <code class="cmd-line">${esc(parsed.command || '(empty command)')}</code>
-        ${exitHtml}
-      </div>
-      ${outputHtml}
-    </div>
-  `;
-}
-
-function humanizeStep(ev: FullEvent): { badge: string; title: string; isMarkdown: boolean; isCommand: boolean } {
-  if (ev.kind === 'reasoning') {
-    const first = ev.detail.replace(/\*\*/g, '').split('\n')[0].trim();
-    return { badge: '思考', title: clipChars(first || '推理分析', 72), isMarkdown: true, isCommand: false };
-  }
-  if (ev.kind === 'agent_message') {
-    const first = ev.detail.replace(/[#*`]/g, '').split('\n')[0].trim();
-    return { badge: '结论', title: clipChars(first || '阶段输出', 72), isMarkdown: true, isCommand: false };
-  }
-  if (ev.kind.startsWith('command.')) {
-    const cmd = cleanShellCmd(ev.detail, ev.meta);
-    return {
-      badge: ev.kind === 'command.started' ? '执行中' : '命令',
-      title: clipChars(cmd, 72),
-      isMarkdown: false,
-      isCommand: true,
-    };
-  }
-  if (ev.kind.startsWith('file.')) {
-    return { badge: '文件', title: clipChars(ev.detail.split('\n')[0].trim() || '文件变更', 72), isMarkdown: false, isCommand: false };
-  }
-  if (ev.kind === 'error') {
-    return { badge: '错误', title: clipChars(ev.detail.split('\n')[0].trim(), 72), isMarkdown: false, isCommand: false };
-  }
-  if (ev.kind === 'thread.started') return { badge: '会话', title: ev.detail, isMarkdown: false, isCommand: false };
-  if (ev.kind === 'turn.completed') return { badge: '完成', title: ev.detail, isMarkdown: false, isCommand: false };
-  return { badge: ev.kind, title: clipChars(ev.detail.split('\n')[0].trim(), 72), isMarkdown: false, isCommand: false };
-}
-
 function activeCwdFilter(): string | undefined {
   if (!sessionScopeCwd) return undefined;
   return activeWorkspaceCwd() || snapshot.selected_job?.cwd || snapshot.jobs?.find((j) => j.cwd)?.cwd || undefined;
@@ -498,7 +90,7 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
   const jobsKey = (snap.jobs || [])
     .map((j) => `${j.job_id}:${j.status}:${Boolean(j.orphaned)}:${j.pinned ? 1 : 0}:${j.archived ? 1 : 0}:${j.title || ''}:${j.event_count}:${j.latest_step || ''}`)
     .join('|');
-  const defKey = JSON.stringify(snap.defaults || {});
+  const defKey = `${JSON.stringify(snap.defaults || {})}:${contentDigest(JSON.stringify(snap.capabilities || {}))}`;
   const sesKey = `${showSessionManager}:${retentionExpanded}:${sessionIncludeArchived}:${sessionScopeCwd}:${sessionSearch}:${editingTitleJobId || ''}:${confirmActionKey || ''}:${JSON.stringify(snap.session_policy || {})}:${JSON.stringify(snap.session_stats || {})}`;
   const scopeKey = `${scopeMode}:${pinnedConversationId}:${pinnedRootConversationId}:${pinnedWorkspaceCwd}:${knownWorkspaces.join(',')}:${JSON.stringify(snap.conversations || [])}`;
   if (!job) return `empty|${jobsKey}|${defKey}|${sesKey}|${scopeKey}|${showControlDetails}|${showFleetAll}|${statusNotice}`;
@@ -518,8 +110,10 @@ function buildRenderSignature(snap: MonitorSnapshot): string {
     evs.length,
     (job.changed_files || []).length,
     saKey,
-    (job.summary || '').length,
-    (job.diff_preview || '').length,
+    contentDigest(job.summary),
+    contentDigest(job.diff_preview),
+    expandedSteps.size,
+    expandedDiffs.size,
     filterMode,
     scopeKey,
     showControlDetails,
@@ -774,33 +368,34 @@ function capturePinnedScope(snap: MonitorSnapshot, allowUpdateOnHostChange = tru
 }
 
 function syncPolling(): void {
-  const anyRunning =
-    (snapshot.selected_job && isLiveRunning(snapshot.selected_job)) ||
-    (snapshot.jobs || []).some(isLiveRunning);
-
-  if (anyRunning && pollTimer === null) {
+  const active = shouldPoll(snapshot, pollArbiter.isTornDown(), document.visibilityState === 'hidden');
+  if (active && pollTimer === null) {
     pollTimer = window.setInterval(() => {
       void refreshSnapshot(snapshot.selected_job_id ?? undefined);
     }, 1500);
-  } else if (!anyRunning && pollTimer !== null) {
+  } else if (!active && pollTimer !== null) {
     clearPollTimer();
   }
 }
 
 async function refreshSnapshot(jobId?: string, forceRender = false): Promise<void> {
-  if (pollInFlight || actionInFlight) {
+  if (pollArbiter.isTornDown()) return;
+  if (pollInFlight !== null || actionInFlight) {
+    if (jobId) pollArbiter.setPendingJobId(jobId);
     if (forceRender) syncContextOnResume();
     return;
   }
-  const poll = Symbol();
-  pollInFlight = poll;
+  const gen = pollArbiter.beginPoll();
+  if (gen === null) return;
+  pollInFlight = gen;
   let hostChanged = false;
   try {
     const args = sessionFilters(true);
     if (jobId) args.job_id = jobId;
     const next = await callMonitorTool('codex_monitor_snapshot', args);
-    if (pollInFlight !== poll) return;
+    if (!pollArbiter.isCurrent(gen)) return;
     snapshot = next;
+    lastRefreshAtSec = Date.now() / 1000;
     hostChanged = capturePinnedScope(snapshot);
     pruneExpandedSet(expandedSteps, snapshot.selected_job_id);
     pruneExpandedSet(expandedDiffs, snapshot.selected_job_id);
@@ -810,33 +405,45 @@ async function refreshSnapshot(jobId?: string, forceRender = false): Promise<voi
       syncPolling();
     }
   } catch (err) {
-    if (pollInFlight !== poll) return;
+    if (!pollArbiter.isCurrent(gen)) return;
     statusNotice = `刷新失败: ${err instanceof Error ? err.message : String(err)}`;
     render(true);
   } finally {
-    if (pollInFlight === poll) pollInFlight = null;
+    if (pollInFlight === gen) pollInFlight = null;
   }
-  if (hostChanged) await refreshSnapshot(undefined, true);
+  if (pollArbiter.isTornDown()) return;
+  const pendingId = pollArbiter.consumePendingJobId();
+  if (pendingId && pendingId !== snapshot.selected_job_id) {
+    await refreshSnapshot(pendingId, true);
+  } else if (hostChanged) {
+    await refreshSnapshot(undefined, true);
+  }
 }
 
 async function runAction(pending: string, failure: string, action: () => Promise<string>): Promise<void> {
-  if (actionInFlight) {
-    statusNotice = '上一项操作正在执行，请稍后重试';
-    render(true);
+  if (actionInFlight || pollArbiter.isTornDown()) {
+    if (actionInFlight) {
+      statusNotice = '上一项操作正在执行，请稍后重试';
+      render(true);
+    }
     return;
   }
   actionInFlight = true;
-  pollInFlight = null; // Invalidate any earlier poll, even if it returns after this action.
+  pollArbiter.invalidate();
+  pollInFlight = null;
   statusNotice = pending;
   render(true);
   try {
     statusNotice = await action();
+    lastRefreshAtSec = Date.now() / 1000;
   } catch (err) {
     statusNotice = `${failure}: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
     actionInFlight = false;
-    render(true);
-    syncPolling();
+    if (!pollArbiter.isTornDown()) {
+      render(true);
+      syncPolling();
+    }
   }
 }
 
@@ -879,7 +486,7 @@ function savePolicyDefaults(
       model: model || null,
       reasoning_effort: effort || null,
     });
-    snapshot = { ...snapshot, ...defaults };
+    snapshot = mergeDefaultsMetadata(snapshot, defaults);
     if (app.getHostCapabilities()?.updateModelContext) {
       const ctxText =
         policyMode === 'auto'
@@ -1223,9 +830,7 @@ function renderControlDeck(): string {
   for (const p of providers) {
     if (p.model) models.add(p.model);
   }
-  const efforts = caps.available_efforts?.length
-    ? caps.available_efforts
-    : ['low', 'medium', 'high', 'xhigh', 'max'];
+  const efforts = resolveSupportedEfforts(caps, def.model);
 
   const modeOptions = [
     ['auto', 'Auto (按任务自适应)'],
@@ -1406,15 +1011,17 @@ function render(force = false): void {
 
   const allEvents = job.full_events || [];
   const status = formatJobStatus(job);
+  const lifetimeSteps = computeLifetimeStepCount(allEvents);
   const latestRaw = allEvents.length ? allEvents[allEvents.length - 1] : null;
   const latestHuman = latestRaw ? humanizeStep(latestRaw) : null;
+  const stepSummary = lifetimeSteps > allEvents.length ? `共 ${lifetimeSteps} 步` : `共 ${allEvents.length} 步`;
   const bannerText = isInterrupted(job)
-    ? `任务状态：连接已断开（原 MCP 服务已重启，进程已停止，共 ${allEvents.length} 步，耗时 ${job.elapsed_sec ?? 0}s）`
+    ? `任务状态：连接已断开（原 MCP 服务已重启，进程已停止，${stepSummary}，耗时 ${job.elapsed_sec ?? 0}s）`
     : isLiveRunning(job)
       ? latestHuman
         ? `当前动作 [${latestHuman.badge}]：${latestHuman.title}`
         : '等待 Codex 输出首批事件...'
-      : `任务状态：${job.status}（共 ${allEvents.length} 步，耗时 ${job.elapsed_sec ?? 0}s）`;
+      : `任务状态：${job.status}（${stepSummary}，耗时 ${job.elapsed_sec ?? 0}s）`;
 
   const visibleEvents = filterEvents(allEvents);
   const timelineHtml = visibleEvents.length
@@ -1423,12 +1030,15 @@ function render(force = false): void {
           const key = `${job.job_id}:${ev.step}`;
           const info = humanizeStep(ev);
           const defaultOpen = ev.kind === 'agent_message' || ev.kind === 'error';
-          const isOpen = expandedSteps.has(key) || (defaultOpen && ev.step === visibleEvents[0].step) ? 'open' : '';
-          const bodyHtml = info.isMarkdown
-            ? `<div class="md-box" style="margin-top:6px;">${renderMarkdown(ev.detail, job.cwd)}</div>`
-            : info.isCommand
-              ? renderCommandCard(ev.detail, ev.meta)
-              : `<pre class="step-body">${esc(ev.detail)}</pre>`;
+          const isOpenBool = expandedSteps.has(key) || (defaultOpen && ev.step === visibleEvents[0].step);
+          const isOpen = isOpenBool ? 'open' : '';
+          const bodyHtml = !isOpenBool
+            ? ''
+            : info.isMarkdown
+              ? `<div class="md-box" style="margin-top:6px;">${renderMarkdown(ev.detail, job.cwd)}</div>`
+              : info.isCommand
+                ? renderCommandCard(ev.detail, ev.meta)
+                : `<pre class="step-body">${esc(ev.detail)}</pre>`;
           return `
             <details class="step" data-step-key="${esc(key)}" ${isOpen}>
               <summary>
@@ -1534,9 +1144,10 @@ function render(force = false): void {
         <div class="meta-grid">
           <div class="meta-item"><div class="meta-label">Model / Effort</div><div class="meta-value">${esc(job.model || 'active')} · ${esc(job.reasoning_effort || 'default')}</div></div>
           <div class="meta-item"><div class="meta-label">Provider</div><div class="meta-value">${esc(job.provider_name || 'cc-switch active')}</div></div>
-          <div class="meta-item"><div class="meta-label">Elapsed</div><div id="meta-elapsed" class="meta-value">${esc(job.elapsed_sec ?? 0)}s</div></div>
+          <div class="meta-item"><div class="meta-label">Elapsed / 活跃度</div><div id="meta-elapsed" class="meta-value">${esc(job.elapsed_sec ?? 0)}s · 事件 ${esc(formatAgeSeconds(Date.now(), latestRaw?.ts ?? job.updated_at))} · 刷新 ${esc(formatAgeSeconds(Date.now(), lastRefreshAtSec))}</div></div>
           <div class="meta-item"><div class="meta-label">Tokens</div><div class="meta-value">${esc(tokenText)}</div></div>
         </div>
+        <div class="deck-summary" style="margin-top:6px;">${esc(buildMilestoneSummary(job))}</div>
       </div>
 
       ${
@@ -1579,7 +1190,7 @@ function render(force = false): void {
 
       <div class="card">
         <div class="card-title">
-          <span class="card-title-main">实时执行时间线（${visibleEvents.length}/${allEvents.length} 步）</span>
+          <span class="card-title-main">实时执行时间线（${esc(formatStepProgress(visibleEvents.length, allEvents.length, lifetimeSteps))}）</span>
           <span class="cwd-pill" title="${esc(job.cwd || '')}">${esc(job.cwd || '')}</span>
         </div>
         <div class="filter-row">
@@ -1739,8 +1350,13 @@ function render(force = false): void {
     el.addEventListener('toggle', () => {
       const key = el.dataset.stepKey;
       if (!key) return;
-      if (el.open) expandedSteps.add(key);
-      else expandedSteps.delete(key);
+      if (el.open) {
+        const wasOpen = expandedSteps.has(key);
+        expandedSteps.add(key);
+        if (!wasOpen) render(true);
+      } else {
+        expandedSteps.delete(key);
+      }
     });
   });
   const steerEl = document.getElementById('steer-input') as HTMLTextAreaElement | null;
@@ -2014,6 +1630,7 @@ function syncContextOnResume(): void {
 }
 
 function syncVisibleContext(): void {
+  syncPolling();
   if (document.visibilityState === 'visible') syncContextOnResume();
 }
 
@@ -2045,6 +1662,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 app.onteardown = async () => {
+  pollArbiter.teardown();
   clearPollTimer();
   hostConnected = false;
   if (contextSyncTimer !== null) {

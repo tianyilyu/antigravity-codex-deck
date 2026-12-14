@@ -142,7 +142,7 @@ def load_defaults() -> dict[str, Any]:
     if not isinstance(raw, dict):
         return defaults
     mode = raw.get("policy_mode")
-    if mode in _DEFAULT_POLICY_MODES:
+    if isinstance(mode, str) and mode in _DEFAULT_POLICY_MODES:
         defaults["policy_mode"] = mode
     for key in ("model", "reasoning_effort", "provider_name"):
         value = raw.get(key)
@@ -201,19 +201,27 @@ def _read_cc_switch_providers(include_secrets: bool = False) -> list[dict]:
     if not CC_SWITCH_DB.is_file():
         return []
     providers = []
-    conn = sqlite3.connect(f"file:{CC_SWITCH_DB}?mode=ro", uri=True)
+    try:
+        conn = sqlite3.connect(f"file:{CC_SWITCH_DB}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
     try:
         rows = conn.execute(
             "SELECT id, name, is_current, settings_config "
             "FROM providers WHERE app_type = 'codex' ORDER BY is_current DESC, sort_index ASC"
         ).fetchall()
+    except sqlite3.Error:
+        return []
     finally:
         conn.close()
 
     for pid, name, is_current, raw_cfg in rows:
-        cfg_obj = json.loads(raw_cfg or "{}")
-        toml_str = cfg_obj.get("config") if isinstance(cfg_obj, dict) else ""
-        parsed_toml = tomllib.loads(toml_str) if isinstance(toml_str, str) and toml_str.strip() else {}
+        try:
+            cfg_obj = json.loads(raw_cfg or "{}")
+            toml_str = cfg_obj.get("config") if isinstance(cfg_obj, dict) else ""
+            parsed_toml = tomllib.loads(toml_str) if isinstance(toml_str, str) and toml_str.strip() else {}
+        except (ValueError, TypeError, tomllib.TOMLDecodeError):
+            continue
         mp_name = parsed_toml.get("model_provider")
         mp_block = (parsed_toml.get("model_providers") or {}).get(mp_name, {}) if mp_name else {}
 
@@ -842,7 +850,7 @@ async def codex_set_defaults(
 @mcp.tool()
 async def codex_capabilities(query_remote_models: bool = False) -> str:
     """Inspect available Codex models, reasoning efforts, and cc-switch providers dynamically."""
-    capabilities = _collect_capabilities(query_remote_models=query_remote_models)
+    capabilities = await asyncio.to_thread(_collect_capabilities, query_remote_models=query_remote_models)
     return json.dumps(
         {
             "defaults": load_defaults(),
