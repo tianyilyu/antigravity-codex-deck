@@ -11,7 +11,7 @@ if ! command -v uv >/dev/null 2>&1; then
   echo "Error: 'uv' is required. Install it from https://docs.astral.sh/uv/" >&2
   exit 1
 fi
-uv sync --directory "${REPO_DIR}/mcp_server"
+uv sync --directory "${REPO_DIR}/mcp_server" --frozen
 
 echo "[2/4] Checking Codex Monitor UI bundle..."
 if [ ! -f "${REPO_DIR}/mcp_server/ui/dist/monitor.html" ]; then
@@ -25,7 +25,9 @@ if [ ! -f "${REPO_DIR}/mcp_server/ui/dist/monitor.html" ]; then
 fi
 
 echo "[3/4] Checking Codex CLI binary..."
-if command -v codex >/dev/null 2>&1; then
+if [ -n "${CODEX_BIN:-}" ] && [ -x "${CODEX_BIN}" ]; then
+  echo "Found Codex CLI via CODEX_BIN: ${CODEX_BIN}"
+elif command -v codex >/dev/null 2>&1; then
   echo "Found Codex CLI: $(command -v codex)"
 elif [ -x "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex" ]; then
   echo "Found bundled ChatGPT.app Codex CLI."

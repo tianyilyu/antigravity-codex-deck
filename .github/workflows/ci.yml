@@ -19,16 +19,20 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Python dependencies and run unit tests
+      - name: Check shell scripts and Python unit tests
         run: |
+          bash -n scripts/install.sh
+          sh -n scripts/run_server.sh
           uv sync --directory mcp_server --frozen
-          uv run --directory mcp_server python -m unittest discover -s tests -v
+          uv run --directory mcp_server --frozen python -m unittest discover -s tests -v
 
-      - name: Type-check, build, and verify Codex Monitor UI bundle
+      - name: Test, type-check, build, and verify Codex Monitor UI bundle
         run: |
           npm --prefix mcp_server/ui ci
+          npm --prefix mcp_server/ui test
           ./mcp_server/ui/node_modules/.bin/tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict mcp_server/ui/src/monitor.ts
           npm --prefix mcp_server/ui run build
+          git diff --exit-code -- mcp_server/ui/dist/monitor.html
           python3 -c '
           import pathlib, subprocess, tempfile
           html = pathlib.Path("mcp_server/ui/dist/monitor.html").read_text(encoding="utf-8")

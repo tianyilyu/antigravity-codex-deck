@@ -27,10 +27,10 @@
 flowchart LR
     U["开发者"] -->|"自然语言需求 / 插话"| G["Gemini 主控 + Flash 托管子代理"]
     U <-->|"一键强度 / Fleet 总览 / Stop / 纠偏"| UI["Codex Monitor (aux_pane & global MCP App)"]
-    G -->|"codex_start / codex_reply_start / codex_wait_any / codex_steer"| S["server.py (18 个 MCP 工具 + 策略引擎)"]
+    G -->|"codex_start / codex_reply_start / codex_wait_any / codex_steer"| S["server.py (19 个 MCP 工具: 13 模型 + 6 UI 专用)"]
     UI <-->|"1.5s 轮询 + 控制与纠偏接口 (app-only)"| S
     S -->|"读取配置与锁定策略"| CFG["~/.codex/ (config.toml, worker_defaults.json, 可选 cc-switch.db)"]
-    S -->|"流式解析 + 子线程穿透"| R["runner.py -> worker_jobs/<id>.json + sessions/**/rollout-*.jsonl"]
+    S -->|"流式解析 + 子线程穿透"| R["runner.py + rollouts.py -> worker_jobs/<id>.json + sessions/**/rollout-*.jsonl"]
     R -->|"codex exec / resume / review"| C["Codex CLI + 内部 spawn_agent 子代理"]
 ```
 
@@ -80,7 +80,7 @@ cd antigravity-codex-deck
 | :--- | :--- |
 | `codex_capabilities` | 探测当前 `config.toml`、模型列表、`available_efforts`、`worker_defaults`、可选 `cc-switch` 线路与 `/v1/models`。 |
 | `codex_start` | 后台异步启动 Codex（默认 `timeout_sec=0` 不限时，支持 `title`、`batch_id`、`role`、`worktree=True`、原生传图 `images=[...]`、`conversation_id`），立即返回 `job_id`。 |
-| `codex_reply_start` | 基于既有 `thread_id` 后台异步续跑多轮对话（默认 `timeout_sec=0`，支持原生传图 `images=[...]` 并自动继承 `conversation_id`、`batch_id`、`role`、`parent_job_id`）。 |
+| `codex_reply_start` | 基于既有 `thread_id` 后台异步续跑多轮对话（默认 `timeout_sec=0`，支持原生传图 `images=[...]`，自动继承 `conversation_id`/`root_conversation_id` 并在审查线程上保留 `read-only` 沙箱；支持显式传入 `batch_id`/`role`/`parent_job_id`）。 |
 | `codex_wait` / `codex_wait_any` | 事件驱动等待单个任务完成（`codex_wait`）或并发 Fleet 批次中任一/全部任务完成（`codex_wait_any`）。 |
 | `codex_steer` | 安全中止运行中的任务（或接续已完成任务）并沿原 `thread_id` 注入纠偏指令，自动关联 `parent_job_id`。 |
 | `codex_status` | 按 `job_id` 查询精简实时进度、`changed_files` 与最终总结。 |
@@ -89,7 +89,7 @@ cd antigravity-codex-deck
 | `codex_reply` | 同步续跑已有 `thread_id`（`timeout_sec=150`，适合 2 分钟内小追问）。 |
 | `codex_review` | 只读代码审查（未提交改动、分支 diff 或指定 commit）。 |
 | `codex_cancel` | 中止运行中的后台任务。 |
-| `codex_list_jobs` | 按时间倒序列出最近与运行中任务（含 `batch_id`、`role`、`latest_step`、`+added/-removed` 汇总）。 |
+| `codex_list_jobs` | 按「实时运行中 → 置顶 → 最新启动」顺序列出任务（含 `batch_id`、`role`、`latest_step`、`+added/-removed` 汇总）。 |
 
 ### UI 专用工具（6 个，`visibility: ["app"]`）
 
@@ -106,7 +106,7 @@ cd antigravity-codex-deck
 
 * **零密钥外泄**：`cc-switch.db` 与 `config.toml` 中的 Bearer Token / API Key 永远不会返回给模型或前端 UI；临时切换其他 `cc-switch` 供应商时创建 `0700`/`0600` 临时 `CODEX_HOME` 并在 `finally` 中销毁。
 * **私有任务日志**：JSON 与 Markdown 轨迹原子写入 `~/.codex/worker_jobs`（`0700` 目录、`0600` 文件），并校验 12–32 位十六进制 `job_id` 防止路径穿越。
-* **最小权限沙箱**：代码实现使用 `workspace-write`，代码审查与审计强制 `read-only`，可选开启 `--worktree` 隔离并发改动。
+* **最小权限沙箱与上游 403/401 熔断保护**：代码实现使用 `workspace-write`，代码审查与审计强制 `read-only`（续跑/纠偏自动保留只读约束）；流式读取遇到上游 `403 Forbidden` / `401 Unauthorized` 策略拒绝时立即中止子进程、阻止 CLI 反复重试撞风控。多轮 `codex_reply` 续跑请保持在当前激活线路（临时切换其他 `cc-switch` 线路仅作用于单次任务的临时 `CODEX_HOME`）。
 
 ---
 
@@ -114,13 +114,15 @@ cd antigravity-codex-deck
 
 ```bash
 # 运行离线单元测试
-uv sync --directory mcp_server
-uv run --directory mcp_server python -m unittest discover -s tests -v
+uv sync --directory mcp_server --frozen
+uv run --directory mcp_server --frozen python -m unittest discover -s tests -v
 
-# 重新构建并校验单文件 Codex Monitor 前端
+# 运行前端测试、类型检查并重新构建单文件 Codex Monitor
 npm --prefix mcp_server/ui ci
+npm --prefix mcp_server/ui test
 ./mcp_server/ui/node_modules/.bin/tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict mcp_server/ui/src/monitor.ts
 npm --prefix mcp_server/ui run build
+git diff --exit-code -- mcp_server/ui/dist/monitor.html
 ```
 
 ## 开源协议

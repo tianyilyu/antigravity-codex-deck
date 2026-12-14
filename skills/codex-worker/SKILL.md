@@ -15,7 +15,8 @@ description: >-
 
 Use Gemini (Antigravity) as the **human-facing planner and final reviewer**, and delegate
 heavy, multi-turn implementation or verification loops to `codex-worker` backed by your
-`cc-switch` GPT providers and the live `Codex Monitor` side-pane UI.
+active Codex CLI credentials (or optional `cc-switch` providers) and the live `Codex Monitor`
+side-pane UI.
 
 ## 1. When to Delegate vs. Handle Directly
 
@@ -29,8 +30,7 @@ Delegate to `codex-worker` when **any** of these hold:
 Handle directly in Antigravity (do **NOT** call `codex-worker`) when:
 - It is a small 1–2 file edit, quick lookup, or pure Q&A (delegation latency/overhead outweighs savings).
 - The task relies on Antigravity-native tools (browser subagent, image generation, artifacts)
-  or domain-specific personal skills (`weekly-report`, `paper-deep-read`, `resume-tianyi`, etc.)
-  unless isolating a standalone coding submodule.
+  or domain-specific non-coding workflows unless isolating a standalone coding submodule.
 
 ## 2. Dynamic Model & Reasoning Effort Policy (`codex_capabilities`)
 
@@ -39,10 +39,10 @@ when the user asks what models/intensities are available), call `codex_capabilit
 - Respect `defaults.policy_mode` configured by the user in **Codex Monitor**:
   - `strict`: The server enforces the user's locked provider/model/effort automatically.
   - `fallback`: If you omit `model`/`reasoning_effort`, the user's saved baseline applies.
-  - `auto`: Choose proportionally to task difficulty from `available_efforts`:
-    - Straightforward boilerplate / small script / quick review -> `low` or `medium`.
-    - Multi-file implementation / iterative test-fix debugging -> `high`.
-    - Hard algorithmic problem, subtle concurrency/architecture issue, or high-stakes review -> `xhigh` or `max` (if supported).
+  - `auto`: Choose model & reasoning effort proportionally to task difficulty from `catalog_models` / `available_efforts` (avoid hardcoding model slugs):
+    - Straightforward boilerplate, bounded fixes, or quick review -> standard model at `low` or `medium`.
+    - Multi-file implementation or iterative test-fix debugging -> standard model at `high`.
+    - Broad architecture audits, subtle concurrency/lifecycle reproductions, or high-stakes reviews -> top reasoning model at `high`/`xhigh`, escalating to `max` only for exhaustive or unresolved investigations.
 - **Explicit user choice in chat**: Honor the user's requested model, `provider_name`, or reasoning level verbatim (note: in `strict` mode, inform the user if their UI lock is overriding chat parameters).
 - **Multi-provider switching**: Pass `provider_name` only when targeting a non-active `cc-switch` provider; keep multi-turn `codex_reply` follow-ups on the active provider.
 

@@ -25,10 +25,10 @@ Let **Gemini (Antigravity)** handle architecture, human-facing communication, an
 flowchart LR
     U["Developer"] -->|"Task / Chat"| G["Gemini Coordinator + Flash Supervisors"]
     U <-->|"1-Click Effort / Fleet / Steer / Stop"| UI["Codex Monitor (aux_pane & global MCP App)"]
-    G -->|"codex_start / codex_reply_start / codex_wait_any / codex_steer"| S["server.py (18 MCP Tools + Policy Engine)"]
+    G -->|"codex_start / codex_reply_start / codex_wait_any / codex_steer"| S["server.py (19 MCP Tools: 13 model + 6 app-only)"]
     UI <-->|"1.5s Polling + Defaults & Steer (app-only)"| S
     S -->|"Reads config & defaults"| CFG["~/.codex/ (config.toml, worker_defaults.json, optional cc-switch.db)"]
-    S -->|"Streams & Rollout Tree"| R["runner.py -> worker_jobs/<id>.json + sessions/**/rollout-*.jsonl"]
+    S -->|"Streams & Rollout Tree"| R["runner.py + rollouts.py -> worker_jobs/<id>.json + sessions/**/rollout-*.jsonl"]
     R -->|"codex exec / resume / review"| C["Codex CLI + Internal spawn_agent Children"]
 ```
 
@@ -99,7 +99,7 @@ If you prefer registering only the MCP server in `~/.gemini/config/mcp_config.js
 | :--- | :--- |
 | `codex_capabilities` | Inspect active `config.toml`, model catalog, `available_efforts`, `defaults` policy, optional `cc-switch` providers, and optional `/v1/models` probe. |
 | `codex_start` | Launch an async Codex task (`timeout_sec=0`, optional `title`, `batch_id`, `role`, `worktree=True`, native `images=[...]`, `conversation_id`). Returns `job_id` immediately. |
-| `codex_reply_start` | Launch an async follow-up turn (`timeout_sec=0`) on an existing `thread_id` (supports native `images=[...]` and inherits `conversation_id`/`batch_id`/`role`/`parent_job_id`). |
+| `codex_reply_start` | Launch an async follow-up turn (`timeout_sec=0`) on an existing `thread_id` (supports native `images=[...]`, automatically inherits `conversation_id`/`root_conversation_id` and preserves `read-only` sandbox on review threads; accepts explicit `batch_id`/`role`/`parent_job_id`). |
 | `codex_wait` / `codex_wait_any` | Block cleanly until a single job completes (`codex_wait`) or until `"any"` / `"all"` jobs in a Fleet batch finish (`codex_wait_any`). |
 | `codex_steer` | Interrupt a running Codex job (or resume a finished one) on its `thread_id` with updated guidance linked via `parent_job_id`. |
 | `codex_status` | Poll compact live events, status, `changed_files`, and final `summary` by `job_id`. |
@@ -108,7 +108,7 @@ If you prefer registering only the MCP server in `~/.gemini/config/mcp_config.js
 | `codex_reply` | Synchronous follow-up turn (`timeout_sec=150`) using `thread_id`. |
 | `codex_review` | Run a read-only code review on uncommitted changes, a branch diff, or a commit. |
 | `codex_cancel` | Terminate a running background job. |
-| `codex_list_jobs` | List recent and active jobs newest-first with `batch_id`, `role`, `latest_step`, and line-change totals. |
+| `codex_list_jobs` | List recent and active jobs ordered live-running first, then pinned, then newest-first, with `batch_id`, `role`, `latest_step`, and line-change totals. |
 
 ### App-Only Tools (`visibility: ["app"]`)
 
@@ -125,7 +125,7 @@ Hidden from the LLM to save context tokens; invoked solely by **Codex Monitor**:
 
 * **Secret Isolation**: `cc-switch.db` and `config.toml` credentials are never returned by `codex_capabilities` or `codex_monitor_snapshot`. Temporary alternate-provider `CODEX_HOME` directories are created with `0700`/`0600` permissions and cleaned up in `finally:`.
 * **Private Job Logs**: Execution snapshots (`*.json` and `*.md`) are written atomically to `~/.codex/worker_jobs` (`0700` dir, `0600` files) with strict hexadecimal `job_id` validation to block path traversal.
-* **Least-Privilege Sandboxing**: Defaults to `workspace-write` for edits and `read-only` for audits/reviews, with `approval_policy="never"` scoped inside Codex's sandbox.
+* **Least-Privilege Sandboxing & Upstream Fail-Fast**: Defaults to `workspace-write` for edits and enforces `read-only` for audits/reviews (preserved across `codex_steer`/follow-ups). On non-transient upstream `403 Forbidden` / `401 Unauthorized` policy rejections, `runner.py` immediately terminates the child process instead of burning retries. Keep multi-turn `codex_reply` follow-ups on the active provider (alternate providers use temporary `CODEX_HOME` directories scoped to a single job).
 
 ---
 
@@ -133,13 +133,15 @@ Hidden from the LLM to save context tokens; invoked solely by **Codex Monitor**:
 
 ```bash
 # 1. Run Python unit tests
-uv sync --directory mcp_server
-uv run --directory mcp_server python -m unittest discover -s tests -v
+uv sync --directory mcp_server --frozen
+uv run --directory mcp_server --frozen python -m unittest discover -s tests -v
 
-# 2. Rebuild & verify the single-file Codex Monitor UI (requires Node 20+)
+# 2. Test, type-check, and rebuild the single-file Codex Monitor UI (requires Node 20+)
 npm --prefix mcp_server/ui ci
+npm --prefix mcp_server/ui test
 ./mcp_server/ui/node_modules/.bin/tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict mcp_server/ui/src/monitor.ts
 npm --prefix mcp_server/ui run build
+git diff --exit-code -- mcp_server/ui/dist/monitor.html
 ```
 
 ## License
